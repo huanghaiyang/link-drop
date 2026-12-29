@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#070d18" />
+    <meta name="description" content="LinkDrop 链传 · 通过局域网与网页安全传输内容库文件（软链接白名单 / 断点续传 / 实时进度 / 传输日志）" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>LinkDrop 链传 · 局域网文件传输</title>
+  </head>
+  <body>
+    <div class="bg-glow" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="#top" aria-label="LinkDrop 链传">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="36" height="36">
+              <defs>
+                <linearGradient id="bm" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0" stop-color="#173457" />
+                  <stop offset="1" stop-color="#0c1b2f" />
+                </linearGradient>
+              </defs>
+              <rect width="64" height="64" rx="18" fill="url(#bm)" />
+              <circle cx="25.5" cy="33.5" r="12" fill="none" stroke="#3ddc97" stroke-width="5" />
+              <circle cx="38.5" cy="30.5" r="12" fill="none" stroke="#6faeff" stroke-width="5" />
+              <circle cx="32" cy="32" r="3.2" fill="#eaf7ff" />
+            </svg>
+          </span>
+          <span class="brand-text">
+            <strong>LinkDrop <em>链传</em></strong>
+            <small>局域网文件传输 · 软链接白名单</small>
+          </span>
+        </a>
+        <nav class="topnav" aria-label="页面导航">
+          <a href="#library">内容库</a>
+          <a href="#tasks">我的下载</a>
+          <a href="#transfers">实时传输</a>
+          <a href="#logs">传输日志</a>
+        </nav>
+        <div class="conn connecting" id="connPill" title="与主机的 WebSocket 实时连接状态">
+          <i></i><span id="connText">正在连接…</span>
+        </div>
+      </div>
+    </header>
+
+    <main id="top" class="wrap">
+      <section class="hero" aria-labelledby="heroName">
+        <div class="hero-main">
+          <div class="chips">
+            <span class="pill mint">软链接白名单</span>
+            <span class="pill blue">HTTP Range 断点续传</span>
+            <span class="pill violet">实时进度 · 传输日志</span>
+          </div>
+          <h1 id="heroName">LinkDrop 链传</h1>
+          <p class="hero-sub" id="heroSub">正在获取主机信息…</p>
+          <p class="lead">
+            局域网传文件，只传放进内容库的那几项。内容库里的每个条目都是指向真实文件的<strong>软链接</strong>：源文件留在原地，不复制、不上传；只有仍能通过软链接校验的文件才会被提供下载。网页端支持页内暂停 / 继续，下载器直连同样可断点续传。
+          </p>
+          <div class="url-row">
+            <span class="url-label">局域网访问</span>
+            <code id="lanUrl">…</code>
+            <button class="btn small outline" id="heroCopyLan" type="button">复制地址</button>
+            <a class="btn small primary" href="#library">浏览内容库</a>
+          </div>
+          <div class="hero-actions">
+            <a class="btn ghost small" href="#tasks">我的下载</a>
+            <a class="btn ghost small" href="#transfers">实时传输</a>
+            <a class="btn ghost small" href="#logs">传输日志</a>
+            <span class="hero-tip">同一 Wi-Fi / 局域网设备打开左侧地址即可互传，无需安装任何软件。</span>
+          </div>
+        </div>
+
+        <div class="hero-art" aria-hidden="true">
+          <svg viewBox="0 0 320 220" width="100%" height="100%" role="img">
+            <defs>
+              <linearGradient id="art-bg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#16405d" />
+                <stop offset="1" stop-color="#0a1a2c" />
+              </linearGradient>
+              <linearGradient id="art-card" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#ffffff" stop-opacity="0.16" />
+                <stop offset="1" stop-color="#ffffff" stop-opacity="0.05" />
+              </linearGradient>
+            </defs>
+            <rect x="0" y="0" width="320" height="220" rx="26" fill="url(#art-bg)" />
+            <rect x="46" y="56" width="228" height="104" rx="52" fill="#3ddc97" opacity="0.07" />
+            <!-- 源文件卡片 -->
+            <g transform="translate(20 34)">
+              <rect width="58" height="74" rx="12" fill="url(#art-card)" stroke="#ffffff" stroke-opacity="0.18" />
+              <rect x="12" y="15" width="34" height="5" rx="2.5" fill="#3ddc97" opacity="0.9" />
+              <rect x="12" y="28" width="24" height="5" rx="2.5" fill="#ffffff" opacity="0.38" />
+              <rect x="12" y="41" width="30" height="5" rx="2.5" fill="#ffffff" opacity="0.26" />
+              <rect x="12" y="54" width="18" height="5" rx="2.5" fill="#ffffff" opacity="0.2" />
+            </g>
+            <!-- 相扣双环 -->
+            <g fill="none" stroke-width="10" stroke-linecap="round">
+              <circle cx="141" cy="100" r="30" stroke="#3ddc97" />
+              <circle cx="179" cy="95" r="30" stroke="#6faeff" />
+            </g>
+            <circle cx="160" cy="98" r="6" fill="#eaf7ff" />
+            <!-- 软链接卡片 -->
+            <g transform="translate(242 112)">
+              <rect width="58" height="74" rx="12" fill="#6faeff" fill-opacity="0.16" stroke="#6faeff" stroke-opacity="0.35" />
+              <g fill="none" stroke-width="3.5">
+                <circle cx="21" cy="37" r="9" stroke="#6faeff" />
+                <circle cx="37" cy="37" r="9" stroke="#3ddc97" />
+              </g>
+            </g>
+            <!-- 点状传送带 -->
+            <g>
+              <circle cx="46" cy="188" r="3.2" fill="#3ddc97" opacity="0.55" />
+              <circle cx="78" cy="184" r="3.2" fill="#6faeff" opacity="0.6" />
+              <circle cx="110" cy="181" r="3.2" fill="#3ddc97" opacity="0.65" />
+              <circle cx="142" cy="180" r="3.2" fill="#6faeff" opacity="0.7" />
+              <circle cx="174" cy="181" r="3.2" fill="#3ddc97" opacity="0.75" />
+              <circle cx="206" cy="184" r="3.2" fill="#6faeff" opacity="0.8" />
+              <circle cx="238" cy="188" r="3.2" fill="#3ddc97" opacity="0.9" />
+              <path d="M258 180 L272 188 L258 196" fill="none" stroke="#3ddc97" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" />
+            </g>
+          </svg>
+        </div>
+      </section>
+
+      <section class="stats" id="statCards" aria-label="运行统计"></section>
+
+      <section class="panel" id="library" aria-labelledby="libTitle">
+        <div class="panel-head">
+          <div>
+            <h2 id="libTitle">内容库</h2>
+            <p>只有放进内容库的软链接文件才可以被下载：普通文件、文件夹与失效软链接都会被忽略。源文件留在原位置，不复制、不上传。</p>
+          </div>
+          <div class="panel-tools">
+            <label class="search">
+              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.5-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <input id="libSearch" type="search" placeholder="搜索文件名或源路径…" autocomplete="off" spellcheck="false" />
+            </label>
+            <button class="btn small outline" id="refreshLibBtn" type="button">刷新</button>
+          </div>
+        </div>
+        <div id="libNotice"></div>
+        <div id="libraryGrid" class="file-grid"></div>
+        <div class="panel-foot" id="libCount"></div>
+      </section>
+
+      <section class="panel" id="tasks" aria-labelledby="taskTitle">
+        <div class="panel-head">
+          <div>
+            <h2 id="taskTitle">我的下载 <span class="count-badge" id="taskCount">0</span></h2>
+            <p>页内分块续传：每块 1 MiB，暂停、断网或关闭页面后点「继续下载」即可从断点接着下。已下载数据优先保存在浏览器 OPFS 中，刷新页面也不会丢；不支持 OPFS 的浏览器会回退到内存缓存。</p>
+          </div>
+        </div>
+        <div id="taskList"></div>
+      </section>
+
+      <section class="split" id="transfers" aria-label="实时传输与在线设备">
+        <div class="panel">
+          <div class="panel-head compact">
+            <div>
+              <h2>实时传输 <span class="count-badge" id="activeCount">0</span></h2>
+              <p>服务端实时快照（WebSocket 每 0.5 秒推送），包含网页端、浏览器直连与下载器的全部传输。</p>
+            </div>
+          </div>
+          <div id="activeList"></div>
+        </div>
+        <div class="panel">
+          <div class="panel-head compact">
+            <div>
+              <h2>在线设备 <span class="count-badge" id="clientCount">0</span></h2>
+              <p>当前通过网页端连接到此主机的设备；关闭页面后会自动离线。</p>
+            </div>
+          </div>
+          <div id="clientList"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="logs" aria-labelledby="logTitle">
+        <div class="panel-head">
+          <div>
+            <h2 id="logTitle">传输日志 <span class="count-badge" id="logCount">0</span></h2>
+            <p id="logPaths">每次开始、续传、完成、中断、失败、取消都会保留记录，重启主机后仍可追溯。</p>
+          </div>
+          <div class="panel-tools">
+            <button class="btn small outline" id="logRefreshBtn" type="button">刷新日志</button>
+          </div>
+        </div>
+        <div class="seg" id="logFilters" role="tablist" aria-label="按状态筛选传输日志">
+          <button type="button" class="active" data-log-filter="all">全部</button>
+          <button type="button" data-log-filter="active">传输中</button>
+          <button type="button" data-log-filter="completed">已完成</button>
+          <button type="button" data-log-filter="resumable">已中断 · 可续传</button>
+          <button type="button" data-log-filter="cancelled">已取消</button>
+          <button type="button" data-log-filter="failed">失败</button>
+        </div>
+        <div class="log-head" aria-hidden="true">
+          <span>时间</span><span>状态</span><span>文件 / 方式</span><span>设备</span><span>进度</span><span></span>
+        </div>
+        <div id="logList" class="log-list"></div>
+        <div class="center">
+          <button class="btn outline small" id="logMoreBtn" type="button" hidden>加载更多</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        <p>
+          <strong>传输规则</strong>：下载入口每次请求都会重新扫描内容库，确认条目仍是软链接且目标为普通文件；不提供上传、修改或删除源文件的接口；移出内容库只会删除软链接。
+        </p>
+        <p>
+          <strong>断点续传</strong>：页内下载通过分块 Range 请求与 <code>X-LinkDrop-Session</code> 会话合并为同一条传输记录；直连下载支持 <code>Range</code> / <code>If-Range</code>；文件在续传期间被替换时会返回 409 并作废旧断点。
+        </p>
+        <p class="footer-dim">LinkDrop 链传 · Rust + CPUI + Vite · 所有数据与日志都保存在主机数据目录内。</p>
+      </div>
+    </footer>
+
+    <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
+    <noscript>需要启用 JavaScript 才能浏览内容库与断点续传下载。</noscript>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

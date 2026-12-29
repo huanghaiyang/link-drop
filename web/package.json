@@ -1,0 +1,16 @@
+{
+  "name": "linkdrop-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5183",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview --host 127.0.0.1 --port 4183"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3",
+    "vite": "8.4.6"
+  }
+}
