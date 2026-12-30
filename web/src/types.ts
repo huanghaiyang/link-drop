@@ -19,6 +19,21 @@ export interface LibraryView {
   refreshed_at: number;
 }
 
+export interface InboxItem {
+  id: string;
+  name: string;
+  size: number;
+  modified_at: number;
+  ext: string;
+}
+
+export interface InboxView {
+  dir: string;
+  items: InboxItem[];
+  total_bytes: number;
+  refreshed_at: number;
+}
+
 export interface Transfer {
   id: string;
   item_id: string;
@@ -42,6 +57,7 @@ export interface Transfer {
   last_error: string | null;
   mode: string;
   version: string;
+  direction: "send" | "receive";
 }
 
 export interface ClientInfo {
@@ -65,6 +81,8 @@ export interface ServerInfo {
   library_dir: string;
   logs_dir: string;
   data_dir: string;
+  accept_uploads: boolean;
+  inbox_dir: string;
   os: string;
 }
 
@@ -77,11 +95,16 @@ export interface Stats {
   online_clients: number;
   library_count: number;
   library_bytes: number;
+  sent_count: number;
+  received_count: number;
+  inbox_count: number;
+  inbox_bytes: number;
 }
 
 export interface Snapshot {
   server: ServerInfo;
   library: LibraryView;
+  inbox: InboxView;
   active: Transfer[];
   history: Transfer[];
   clients: ClientInfo[];
@@ -95,4 +118,15 @@ export interface LogsResponse {
   offset: number;
   limit: number;
   items: Transfer[];
+}
+
+/** `POST /api/uploads/init` / `GET /api/uploads/{id}` / 分块 PUT 的统一响应。 */
+export interface UploadStatus {
+  upload_id: string;
+  transfer_id: string;
+  name: string;
+  size: number;
+  received: number;
+  state: TransferState;
+  completed: boolean;
 }

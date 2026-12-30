@@ -104,6 +104,11 @@ export function stateLabel(s: TransferState): string {
 
 export function modeLabel(mode: string): string {
   if (mode === "web") return "网页端 · 分块续传";
+  if (mode === "upload") return "网页上传 · 分块续传";
   if (mode === "browser") return "浏览器 / 下载器直连";
   return "接口直连";
+}
+
+export function directionLabel(direction: string): string {
+  return direction === "receive" ? "接收" : "发送";
 }

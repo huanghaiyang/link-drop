@@ -1,4 +1,4 @@
-//! CPUI 原生界面：概览 / 内容库 / 传输 / 传输日志 / 设置，共五个页面。
+//! CPUI 原生界面：概览 / 内容库 / 收件箱 / 传输 / 传输日志 / 设置，共六个页面。
 
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender};
@@ -77,6 +77,7 @@ pub fn linkdrop_theme() -> Theme {
 enum Tab {
     Overview,
     Library,
+    Inbox,
     Transfers,
     Logs,
     Settings,
@@ -104,6 +105,9 @@ pub struct LinkApp {
     search: String,
     confirm_remove: Option<String>,
     ask_add_dialog: bool,
+
+    // 收件箱
+    confirm_inbox_delete: Option<String>,
 
     // 传输
     transfer_filter: String,
@@ -141,6 +145,7 @@ impl LinkApp {
             search: String::new(),
             confirm_remove: None,
             ask_add_dialog: false,
+            confirm_inbox_delete: None,
             transfer_filter: "all".into(),
             log_events,
             log_filter: "all".into(),
@@ -192,6 +197,7 @@ impl LinkApp {
                             ui.column().w_fill().gap(14).pr(6).pb(10).children(|ui| match self.tab {
                                 Tab::Overview => self.render_overview(ui, &snap),
                                 Tab::Library => self.render_library(ui, &snap),
+                                Tab::Inbox => self.render_inbox(ui, &snap),
                                 Tab::Transfers => self.render_transfers(ui, &snap),
                                 Tab::Logs => self.render_logs(ui),
                                 Tab::Settings => self.render_settings(ui, &snap),
@@ -219,6 +225,7 @@ impl LinkApp {
             .cloned()
             .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
         let item_count = snap.stats.library_count;
+        let inbox_count = snap.stats.inbox_count;
         let active_count = snap.stats.active_count;
 
         self.nav_sel = self.tab;
@@ -256,6 +263,9 @@ impl LinkApp {
                             ui.sidebar_item(&mut self.nav_sel, Tab::Library, "内容库")
                                 .icon(IconName::FolderOpen)
                                 .badge(item_count);
+                            ui.sidebar_item(&mut self.nav_sel, Tab::Inbox, "收件箱")
+                                .icon(IconName::Inbox)
+                                .badge(inbox_count);
                             ui.sidebar_item(&mut self.nav_sel, Tab::Transfers, "传输")
                                 .icon(IconName::DownloadLine)
                                 .badge(active_count);
@@ -306,6 +316,7 @@ impl LinkApp {
         if self.nav_sel != self.tab {
             self.tab = self.nav_sel;
             self.confirm_remove = None;
+            self.confirm_inbox_delete = None;
             if self.tab == Tab::Logs {
                 self.log_loaded_at = 0;
             }
@@ -404,13 +415,15 @@ impl LinkApp {
                         pill(ui, "软链接白名单", c(ACCENT));
                         pill(ui, "HTTP Range 断点续传", c(BLUE));
                         pill(ui, "实时进度 · 传输日志", c(VIOLET));
+                        pill(ui, "电脑接收 · 收件箱", c(AMBER));
                     });
                     ui.text("局域网传文件，只传你放进内容库的那几项。")
                         .text_size(22.0)
                         .font_bold();
                     ui.text(
                         "内容库里的每个条目都是指向真实文件的软链接：源文件留在原地，不复制、不上传。\
-                         只有仍能通过软链接校验的文件才会被提供下载；网页端支持暂停/继续，下载器直连同样可断点续传。",
+                         只有仍能通过软链接校验的文件才会被提供下载；网页端支持暂停/继续，下载器直连同样可断点续传。\
+                         同一局域网设备也能在网页端把文件发送到这台电脑，自动保存到独立收件箱，支持分块续传与日志。",
                     )
                     .text_size(12.5)
                     .text_color(c(TEXT_SOFT));
@@ -448,6 +461,10 @@ impl LinkApp {
                         }
                         if ui.button("打开内容库目录").outline().icon(IconName::FolderOpen).clicked() {
                             open_folder(&server.library_dir);
+                        }
+                        if ui.button("打开收件箱").outline().icon(IconName::Inbox).clicked() {
+                            self.tab = Tab::Inbox;
+                            self.nav_sel = Tab::Inbox;
                         }
                         if ui.button("查看传输日志").ghost().icon(IconName::History).clicked() {
                             self.tab = Tab::Logs;
@@ -487,7 +504,10 @@ impl LinkApp {
                 c(VIOLET),
                 "累计完成",
                 format!("{} 次", stats.completed_count),
-                format!("累计传输 {}", util::format_size(stats.total_transferred)),
+                format!(
+                    "发送 {} · 接收 {} · 收件箱 {} 项",
+                    stats.sent_count, stats.received_count, stats.inbox_count
+                ),
             );
             stat_card(
                 ui,
@@ -528,7 +548,7 @@ impl LinkApp {
                             ui,
                             IconName::DownloadLine,
                             "当前没有进行中的传输",
-                            "把内容库里的下载链接发给同一局域网的朋友，或在自己浏览器里打开网页端；传输一开始就会实时显示在这里。",
+                            "把内容库里的下载链接发给同一局域网的朋友，或让对方在网页端「发送到电脑」上传文件；传输一开始就会实时显示在这里。",
                         );
                     } else {
                         for t in &snap.active {
@@ -595,7 +615,7 @@ impl LinkApp {
                         ui,
                         IconName::History,
                         "还没有传输记录",
-                        "内容库里的文件被下载后，会在这里留下当前状态与进度，并同时写入 logs/ 下的传输日志。",
+                        "内容库里的文件被下载，或网页端把文件发送到电脑收件箱后，都会在这里留下当前状态与进度，并同时写入 logs/ 下的传输日志。",
                     );
                 } else {
                     for t in snap.history.iter().take(5) {
@@ -860,6 +880,190 @@ impl LinkApp {
     }
 
     // ------------------------------------------------------------------
+    // 收件箱（电脑端接收网页上传的文件）
+    // ------------------------------------------------------------------
+
+    fn render_inbox(&mut self, ui: &mut Ui<'_>, snap: &Snapshot) {
+        let inbox = &snap.inbox;
+        let inbox_dir = snap.server.inbox_dir.clone();
+        let accept = snap.server.accept_uploads;
+
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text("电脑收件箱").text_size(17.0).font_bold();
+                ui.text("同一局域网设备在网页端「发送到电脑」上传的文件会保存到这里；收件箱独立于内容库，不会自动进入内容库，也不会改动内容库里的源文件。")
+                    .text_size(11.5)
+                    .muted();
+            });
+            if ui.button("打开网页端").small().outline().icon(IconName::ExternalLink).clicked() {
+                open_url(&format!("http://127.0.0.1:{}", snap.server.port));
+            }
+            if ui.button("打开收件目录").small().primary().icon(IconName::FolderOpen).clicked() {
+                open_folder(&inbox_dir);
+            }
+        });
+
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            if accept {
+                pill(ui, "接收已开启 · 网页端可发送文件到这台电脑", c(ACCENT));
+            } else {
+                pill(ui, "接收已关闭 · 可在「设置」里重新开启", c(AMBER));
+            }
+            pill(
+                ui,
+                &format!(
+                    "共 {} 个文件 · 合计 {}",
+                    inbox.items.len(),
+                    util::format_size(inbox.total_bytes)
+                ),
+                c(BLUE),
+            );
+            ui.spacer();
+            if ui.button("复制目录路径").small().ghost().icon(IconName::Copy).clicked() {
+                ui.copy_text(inbox_dir.clone());
+                ui.toast("已复制收件箱路径").success();
+            }
+        });
+        ui.text(format!("收件目录：{} · 接收记录同时写入传输日志，可在「传输」与「传输日志」页查看。", inbox.dir))
+            .text_size(11.0)
+            .muted()
+            .truncate();
+
+        if let Some(id) = self.confirm_inbox_delete.clone() {
+            let name = inbox
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| "该文件".into());
+            let mut do_delete = false;
+            let mut cancel = false;
+            ui.row()
+                .w_fill()
+                .p(14)
+                .rounded(14)
+                .bg(c(0x2A141B))
+                .gap(10)
+                .items_center()
+                .children(|ui| {
+                    ui.icon(IconName::Warning).size(18.0).text_color(c(RED));
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text(format!("从收件箱删除「{name}」？"))
+                            .text_size(13.5)
+                            .font_semibold();
+                        ui.text("只会删除收件箱目录里的这个已接收文件，不会影响内容库或源文件；此操作不可恢复。")
+                            .text_size(11.5)
+                            .muted();
+                    });
+                    if ui.button("确认删除").small().danger().icon(IconName::Trash).clicked() {
+                        do_delete = true;
+                    }
+                    if ui.button("取消").small().outline().clicked() {
+                        cancel = true;
+                    }
+                });
+            if do_delete {
+                match self.state.remove_inbox_item(&id) {
+                    Ok(name) => Self::toast(ui, format!("已从收件箱删除：{name}"), ToastKind::Success),
+                    Err(e) => Self::toast(ui, e, ToastKind::Error),
+                }
+                self.confirm_inbox_delete = None;
+            } else if cancel {
+                self.confirm_inbox_delete = None;
+            }
+        }
+
+        if inbox.items.is_empty() {
+            ui.column()
+                .w_fill()
+                .p(24)
+                .rounded(16)
+                .bg(c(SURFACE))
+                .children(|ui| {
+                    let clicked = ui
+                        .empty("收件箱还是空的")
+                        .icon(IconName::Inbox)
+                        .description(
+                            "让对方在同一局域网打开网页端，在「发送到电脑」里选择或拖入文件即可传到这里的收件箱；\
+                             本机浏览器打开网页端同样可以测试。收件箱里的文件独立于内容库，不会自动加入内容库。",
+                        )
+                        .children(|ui| ui.button("用本机浏览器打开网页端").primary().icon(IconName::ExternalLink).clicked());
+                    if clicked {
+                        open_url(&format!("http://127.0.0.1:{}", snap.server.port));
+                    }
+                });
+            return;
+        }
+
+        for it in &inbox.items {
+            let (icon, color) = file_icon(&it.ext);
+            let full_path = util::display_path(&self.state.inbox_dir().join(&it.name));
+            let ext_text = if it.ext.is_empty() {
+                "文件".to_string()
+            } else {
+                format!(".{}", it.ext)
+            };
+            ui.row()
+                .w_fill()
+                .p(14)
+                .rounded(14)
+                .bg(c(SURFACE))
+                .gap(12)
+                .items_center()
+                .children(|ui| {
+                    ui.row()
+                        .w(42)
+                        .h(42)
+                        .items_center()
+                        .justify_center()
+                        .rounded(11)
+                        .bg(color.alpha(0.14))
+                        .children(|ui| {
+                            ui.icon(icon).size(21.0).text_color(color);
+                        });
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        ui.row().items_center().gap(8).children(|ui| {
+                            ui.text(&it.name).text_size(14.0).font_semibold().truncate();
+                            pill(ui, &ext_text, color);
+                            pill(ui, "已接收", c(ACCENT));
+                            if it.size == 0 {
+                                pill(ui, "空文件", c(AMBER));
+                            }
+                        });
+                        ui.text(format!("保存在：{full_path}"))
+                            .text_size(11.0)
+                            .muted()
+                            .truncate();
+                        ui.text(format!(
+                            "大小 {} · 接收于 {}（{}）",
+                            util::format_size(it.size),
+                            util::format_time_compact(it.modified_at),
+                            util::format_relative(it.modified_at)
+                        ))
+                        .text_size(11.0)
+                        .text_color(c(TEXT_SOFT));
+                    });
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if ui.button("打开").small().outline().icon(IconName::ExternalLink).clicked() {
+                            open_url(&full_path);
+                        }
+                        if ui.button("复制路径").small().ghost().icon(IconName::Copy).clicked() {
+                            ui.copy_text(full_path.clone());
+                            ui.toast("已复制收件箱文件路径").success();
+                        }
+                        if ui.button("删除").small().ghost().icon(IconName::Trash).clicked() {
+                            self.confirm_inbox_delete = Some(it.id.clone());
+                        }
+                    });
+                });
+        }
+
+        ui.text("提示：收件箱里的文件不会被网页端修改或删除；如需分享给其他设备，请自行决定是否通过「添加文件」加入内容库（会创建指向它的软链接，且当前收件箱文件不会移动）。")
+            .text_size(11.0)
+            .muted();
+    }
+
+    // ------------------------------------------------------------------
     // 传输
     // ------------------------------------------------------------------
 
@@ -867,9 +1071,9 @@ impl LinkApp {
         let stats = &snap.stats;
         ui.row().w_fill().gap(12).children(|ui| {
             mini_stat(ui, IconName::Zap, c(BLUE), "进行中", format!("{} 项", stats.active_count), util::format_speed(stats.active_speed_bps));
-            mini_stat(ui, IconName::Success, c(ACCENT), "已完成", format!("{} 次", stats.completed_count), format!("累计 {}", util::format_size(stats.total_transferred)));
+            mini_stat(ui, IconName::Success, c(ACCENT), "已完成", format!("{} 次", stats.completed_count), format!("发送 {} · 接收 {} · 累计 {}", stats.sent_count, stats.received_count, util::format_size(stats.total_transferred)));
             mini_stat(ui, IconName::Pause, c(AMBER), "可续传", format!("{} 条", stats.interrupted_count), "中断 / 失败后保留断点".into());
-            mini_stat(ui, IconName::History, c(VIOLET), "历史记录", format!("{} 条", snap.history.len()), "持久化于 transfers.json".into());
+            mini_stat(ui, IconName::History, c(VIOLET), "历史记录", format!("{} 条", snap.history.len()), format!("收件箱 {} 项", stats.inbox_count));
         });
 
         // 进行中
@@ -887,7 +1091,7 @@ impl LinkApp {
                     }
                 });
                 if snap.active.is_empty() {
-                    hint_box(ui, IconName::DownloadLine, "当前没有进行中的传输", "开始下载后，这里会实时显示每个传输的进度、速度与剩余时间，可随时取消。");
+                    hint_box(ui, IconName::DownloadLine, "当前没有进行中的传输", "开始下载，或让局域网设备在网页端「发送到电脑」上传文件后，这里会实时显示每个传输的进度、速度与剩余时间，可随时取消。");
                 } else {
                     for t in &snap.active {
                         let cancel = active_card_inner(ui, t, c(SURFACE_2));
@@ -994,7 +1198,7 @@ impl LinkApp {
                         open_folder(&logs_dir);
                     }
                 });
-                ui.text("每次开始、续传、完成、中断、失败、取消都会追加写入日志：可读文本与 NDJSON 各一份，重启后仍可追溯。")
+                ui.text("每次开始、续传、完成、中断、失败、取消（包括网页端发送到电脑的接收上传）都会追加写入日志：可读文本与 NDJSON 各一份，重启后仍可追溯；每条事件带「发送 / 接收」方向标记。")
                     .text_size(11.5)
                     .muted();
                 for (label, path) in [("JSONL", events_path), ("文本", human_path)] {
@@ -1045,7 +1249,7 @@ impl LinkApp {
                 .children(|ui| {
                     ui.empty("暂无日志事件")
                         .icon(IconName::History)
-                        .description("当内容库文件开始被下载时，传输事件会实时出现在这里。");
+                        .description("当内容库文件被下载，或网页端把文件发送到电脑收件箱时，传输事件会实时出现在这里。");
                 });
             return;
         }
@@ -1079,7 +1283,15 @@ impl LinkApp {
                         pill(ui, label, color);
                     });
                     ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text(&ev.file_name).text_size(12.5).font_semibold().truncate();
+                        ui.row().items_center().gap(6).children(|ui| {
+                            let (dir_label, dir_color) = if ev.direction == "receive" {
+                                ("接收", c(ACCENT))
+                            } else {
+                                ("发送", c(BLUE))
+                            };
+                            pill(ui, dir_label, dir_color);
+                            ui.text(&ev.file_name).text_size(12.5).font_semibold().truncate();
+                        });
                         let detail = if ev.detail.is_empty() {
                             format!("传输 {} · 第 {} 段", &ev.transfer_id[..ev.transfer_id.len().min(8)], ev.segments.max(1))
                         } else {
@@ -1173,6 +1385,33 @@ impl LinkApp {
                     pill(ui, &format!("当前端口 {port}"), c(ACCENT));
                     pill(ui, "监听地址 0.0.0.0", c(VIOLET));
                 });
+                ui.column().w_fill().h(1).bg(c(LINE)).children(|_| {});
+                ui.row().w_fill().items_center().gap(14).children(|ui| {
+                    ui.column().w(250).gap(2).children(|ui| {
+                        ui.text("接收文件（收件箱）").text_size(13.5).font_semibold();
+                        ui.text("允许同一局域网设备在网页端「发送到电脑」上传文件到独立收件箱；关闭后只保留内容库下载，已收到的文件不受影响。")
+                            .text_size(11.5)
+                            .muted();
+                    });
+                    let mut on = server.accept_uploads;
+                    let label = if on {
+                        "已开启 · 网页端可发送文件到收件箱"
+                    } else {
+                        "已关闭 · 不接收网页上传"
+                    };
+                    if ui.switch(&mut on, label).changed() {
+                        self.state.set_accept_uploads(on);
+                        Self::toast(
+                            ui,
+                            if on {
+                                "已开启接收文件（收件箱）"
+                            } else {
+                                "已关闭接收文件（收件箱）"
+                            },
+                            ToastKind::Info,
+                        );
+                    }
+                });
                 for (label, url) in [("局域网", &lan_url), ("本机", &local_url)] {
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
                         pill(ui, label, c(BLUE));
@@ -1226,7 +1465,7 @@ impl LinkApp {
                                 .muted();
                         });
                 }
-                ui.text("规则：下载入口每次请求都会重新扫描内容库并确认条目仍是软链接；不提供上传、修改或删除源文件的接口；移出内容库只删除软链接。")
+                ui.text("规则：下载入口每次请求都会重新扫描内容库并确认条目仍是软链接；网页端上传只能写入独立的收件箱目录（data/inbox），不会进入内容库，也不提供修改或删除内容库源文件的接口；移出内容库只删除软链接。")
                     .text_size(11.5)
                     .muted();
             });
@@ -1242,9 +1481,10 @@ impl LinkApp {
                 ui.text("数据与日志").text_size(16.0).font_bold();
                 path_row(ui, "数据目录", &server.data_dir, true);
                 path_row(ui, "日志目录", &server.logs_dir, true);
+                path_row(ui, "收件箱目录", &server.inbox_dir, true);
                 ui.text(format!(
-                    "传输快照写入 {}；每次传输事件追加到 logs/transfers.jsonl（结构化）与 logs/transfers.log（可读文本）。\
-                     临时文件、数据与日志全部位于数据目录内，不写入系统盘。",
+                    "传输快照写入 {}；每次传输事件（含接收上传）追加到 logs/transfers.jsonl（结构化）与 logs/transfers.log（可读文本）。\
+                     未完成的上传分块暂存在数据目录的 uploads/ 子目录，收完后移入 inbox/；临时文件、数据、收件箱与日志全部位于数据目录内，不写入系统盘。",
                     util::display_path(&self.state.transfers_path())
                 ))
                 .text_size(11.5)
@@ -1264,7 +1504,9 @@ impl LinkApp {
                     "网页端下载使用分块 Range 请求并记录会话（X-LinkDrop-Session），暂停或断开后点「继续」从已下载字节续传，多段会合并为同一条传输记录。",
                     "浏览器 / 下载器直连同样支持 Range 与 If-Range：连接中断后重新请求会按客户端 IP、文件与已传偏移匹配历史中断记录并继续。",
                     "续传时服务端用版本令牌（大小 + 修改时间）校验文件未被替换；若文件已变化会返回 409，需要重新开始下载。",
-                    "「传输中」在连接存活时实时刷新进度与速度；连接断开记为「已中断 · 可续传」，读取源文件出错记为「失败」，主动取消记为「已取消」。",
+                    "「发送到电脑」按 2 MiB 分块上传（PUT /api/uploads/{id}/data?offset=N），分块原子提交：未完成的半块在连接中断时自动回滚，暂停、断网、刷新页面或重启主机后都能从断点续传。",
+                    "刷新网页后浏览器无法再直接读取本地文件：已保存的上传任务会提示「重新选择文件继续」，选中同一个文件（按文件名与大小校验）即可接着传。",
+                    "「传输中」在连接存活时实时刷新进度与速度；连接断开记为「已中断 · 可续传」，读取源文件 / 写入分块出错记为「失败」，主动取消记为「已取消」；接收方向的事件同样写入日志并带「接收」标记。",
                 ] {
                     ui.row().w_fill().gap(8).children(|ui| {
                         dot(ui, c(ACCENT), 5.0);
@@ -1331,11 +1573,12 @@ impl App for LinkApp {
 
 fn page_meta(tab: Tab) -> (&'static str, &'static str) {
     match tab {
-        Tab::Overview => ("概览", "局域网服务状态、在线设备与正在进行中的传输，一眼掌握。"),
+        Tab::Overview => ("概览", "局域网服务状态、在线设备与正在进行中的收发传输，一眼掌握。"),
         Tab::Library => ("内容库", "通过软链接放入内容库的文件才能被局域网内的设备下载。"),
-        Tab::Transfers => ("传输", "实时传输进度、速度与历史记录；中断后可续传。"),
-        Tab::Logs => ("传输日志", "持久化的传输事件流，可追溯到每次开始、续传、完成与中断。"),
-        Tab::Settings => ("设置", "服务名称、访问地址、内容库路径与软链接权限说明。"),
+        Tab::Inbox => ("收件箱", "电脑端接收的文件：局域网设备在网页端「发送到电脑」上传后保存在这里。"),
+        Tab::Transfers => ("传输", "实时传输进度、速度与历史记录（含网页上传接收）；中断后可续传。"),
+        Tab::Logs => ("传输日志", "持久化的传输事件流，带发送 / 接收方向，可追溯到每次开始、续传、完成与中断。"),
+        Tab::Settings => ("设置", "服务名称、访问地址、接收开关、内容库路径与软链接权限说明。"),
     }
 }
 
@@ -1469,8 +1712,17 @@ fn state_pill(ui: &mut Ui<'_>, state: TransferState) {
 fn mode_label(mode: &str) -> &'static str {
     match mode {
         "web" => "网页端 · 分块续传",
+        "upload" => "网页上传 · 分块续传",
         "browser" => "浏览器 / 下载器直连",
         _ => "接口直连",
+    }
+}
+
+fn direction_pill(ui: &mut Ui<'_>, direction: &str) {
+    if direction == "receive" {
+        pill(ui, "接收", c(ACCENT));
+    } else {
+        pill(ui, "发送", c(BLUE));
     }
 }
 
@@ -1570,6 +1822,9 @@ fn active_card_inner(ui: &mut Ui<'_>, t: &Transfer, bg: Color) -> bool {
                 .truncate();
             });
             ui.row().gap(8).items_center().children(|ui| {
+                if t.is_receive() {
+                    pill(ui, "接收", c(ACCENT));
+                }
                 if t.resumed_count > 0 {
                     pill(ui, &format!("已续传 ×{}", t.resumed_count), c(VIOLET));
                 }
@@ -1676,6 +1931,7 @@ fn history_row(ui: &mut Ui<'_>, t: &Transfer) {
                 });
             ui.column().w_fill().gap(2).children(|ui| {
                 ui.row().items_center().gap(6).children(|ui| {
+                    direction_pill(ui, &t.direction);
                     ui.text(&t.file_name).text_size(12.5).font_semibold().truncate();
                     if t.resumed_count > 0 {
                         pill(ui, "已续传", c(VIOLET));

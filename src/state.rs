@@ -35,12 +35,28 @@ fn default_port() -> u16 {
     8787
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// 单个上传分块允许的最大字节数（HTTP 请求体上限；网页端使用 2 MiB 分块）。
+pub const MAX_UPLOAD_CHUNK: u64 = 16 * 1024 * 1024;
+/// 单次发送文件允许的最大字节数。
+pub const MAX_UPLOAD_SIZE: u64 = 256 * 1024 * 1024 * 1024;
+/// 上传停在分块边界且无在途分块时，状态查询超过该空闲时长即把「传输中」归为「已中断 · 可续传」。
+pub const UPLOAD_IDLE_INTERRUPT_MS: i64 = 400;
+/// 快照采样时，无在途分块的接收记录空闲超过该时长即自动归为「已中断 · 可续传」。
+pub const UPLOAD_IDLE_SWEEP_MS: i64 = 2500;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ConfigFile {
     #[serde(default = "default_server_name")]
     pub server_name: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// 是否允许局域网设备通过网页端向电脑发送文件（写入收件箱）。
+    #[serde(default = "default_true")]
+    pub accept_uploads: bool,
 }
 
 impl Default for ConfigFile {
@@ -48,6 +64,7 @@ impl Default for ConfigFile {
         Self {
             server_name: default_server_name(),
             port: default_port(),
+            accept_uploads: true,
         }
     }
 }
@@ -129,21 +146,131 @@ pub struct SegmentHandle {
     pub resumed: bool,
 }
 
+/// `POST /api/uploads/init` 交给状态层的初始化信息。
+#[derive(Clone, Debug)]
+pub struct InitUpload {
+    pub name: String,
+    pub size: u64,
+    pub client_ip: String,
+    pub user_agent: String,
+    pub device: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadInitError {
+    Disabled,
+    InvalidName,
+    TooLarge,
+    Io(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadChunkError {
+    NotFound,
+    /// 客户端带来的偏移与服务器已提交进度不一致。
+    OffsetMismatch { received: u64 },
+    InvalidRange { size: u64 },
+    /// 同一上传已经有分块在途。
+    Busy,
+    Finished(TransferState),
+    Io(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadChunkHandle {
+    pub transfer_id: String,
+    pub generation: u64,
+    pub sent: Arc<AtomicU64>,
+    pub base: u64,
+    pub size: u64,
+}
+
+/// 上传会话对外展示的状态（init / status / 分块响应共用）。
+#[derive(Clone, Debug, Serialize)]
+pub struct UploadStatus {
+    pub upload_id: String,
+    pub transfer_id: String,
+    pub name: String,
+    pub size: u64,
+    pub received: u64,
+    pub state: TransferState,
+    pub completed: bool,
+}
+
+/// 持久化在 `data/uploads/<id>.json` 的上传会话元数据。
+/// `.part` 文件长度在校验时总是被截断回 `received`，保证分块原子提交。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UploadMeta {
+    id: String,
+    /// 清洗后的原始文件名（最终落盘时会再挑一个不冲突的名字）。
+    name: String,
+    size: u64,
+    /// 已提交（完整收到）的字节数。
+    received: u64,
+    created_at: i64,
+    updated_at: i64,
+    #[serde(default)]
+    client_ip: String,
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    user_agent: String,
+    #[serde(default)]
+    transfer_id: String,
+}
+
+fn is_valid_upload_id(id: &str) -> bool {
+    id.len() >= 6
+        && id.len() <= 64
+        && id.starts_with("up-")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn upload_status_from(t: &Transfer) -> UploadStatus {
+    let completed = t.state == TransferState::Completed;
+    UploadStatus {
+        upload_id: t.item_id.clone(),
+        transfer_id: t.id.clone(),
+        name: t.file_name.clone(),
+        size: t.total_size,
+        received: if completed {
+            t.total_size
+        } else {
+            t.transferred
+        },
+        state: t.state,
+        completed,
+    }
+}
+
+fn truncate_part(path: &Path, len: u64) -> std::io::Result<()> {
+    let f = OpenOptions::new().write(true).open(path)?;
+    f.set_len(len)?;
+    Ok(())
+}
+
 impl AppState {
     pub fn new(data_dir: PathBuf, port: u16) -> AppState {
         let library_dir = data_dir.join("library");
         let logs_dir = data_dir.join("logs");
         let tmp_dir = data_dir.join("tmp");
+        let inbox_dir = data_dir.join("inbox");
+        let uploads_dir = data_dir.join("uploads");
         let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(&library_dir);
         let _ = fs::create_dir_all(&logs_dir);
         let _ = fs::create_dir_all(&tmp_dir);
+        let _ = fs::create_dir_all(&inbox_dir);
+        let _ = fs::create_dir_all(&uploads_dir);
 
         let (symlink_ok, symlink_note) = symlink::probe(&tmp_dir);
 
         let config = load_config(&data_dir);
         let server_name = config.server_name.clone();
         let transfers = load_transfers(&data_dir);
+        cleanup_orphan_uploads(&uploads_dir, &transfers);
         let library = library::scan(&library_dir);
 
         AppState {
@@ -203,6 +330,29 @@ impl AppState {
 
     pub fn transfers_path(&self) -> PathBuf {
         self.inner.data_dir.join("transfers.json")
+    }
+
+    pub fn inbox_dir(&self) -> PathBuf {
+        self.inner.data_dir.join("inbox")
+    }
+
+    pub fn uploads_dir(&self) -> PathBuf {
+        self.inner.data_dir.join("uploads")
+    }
+
+    pub fn accept_uploads(&self) -> bool {
+        self.inner
+            .config
+            .lock()
+            .map(|c| c.accept_uploads)
+            .unwrap_or(true)
+    }
+
+    pub fn set_accept_uploads(&self, on: bool) {
+        if let Ok(mut cfg) = self.inner.config.lock() {
+            cfg.accept_uploads = on;
+            save_config(&self.inner.data_dir, &cfg);
+        }
     }
 
     pub fn port(&self) -> u16 {
@@ -371,6 +521,28 @@ impl AppState {
                 t.updated_at = now_ms;
             }
         }
+        // 接收方向：没有在途分块、却仍停在「传输中」的记录（分块边界暂停 / 关页 / 断网）
+        // 空闲超过阈值后归为「已中断 · 可续传」，避免快照里永远显示正在传输。
+        let mut stale: Vec<Transfer> = Vec::new();
+        for t in transfers.iter_mut() {
+            if t.is_receive()
+                && t.state == TransferState::Active
+                && !live.contains_key(&t.id)
+                && now_ms.saturating_sub(t.updated_at) >= UPLOAD_IDLE_SWEEP_MS
+            {
+                t.state = TransferState::Interrupted;
+                t.speed_bps = 0.0;
+                t.updated_at = now_ms;
+                t.last_error = None;
+                stale.push(t.clone());
+            }
+        }
+        if !stale.is_empty() {
+            for t in &stale {
+                append_event(&self.inner.logs_dir, t, "interrupted", "上传已暂停或连接已中断，等待续传");
+            }
+            persist_transfers(&self.inner.data_dir, transfers);
+        }
     }
 
     /// 开始一个 HTTP Range 分段：创建或合并传输记录，并登记实时分段。
@@ -511,6 +683,7 @@ impl AppState {
                 last_error: None,
                 mode: req.mode.clone(),
                 version: req.current_version.clone(),
+                direction: "send".into(),
             };
             rt.transfers.push(t);
             prune_transfers(&mut rt.transfers);
@@ -634,6 +807,9 @@ impl AppState {
     }
 
     /// 取消一条传输（网页「取消」按钮调用）。
+    ///
+    /// 发送方向只取消进行中的下载；接收方向还允许取消已中断/失败（可续传）的上传，
+    /// 并清理 `uploads/` 下的分块文件与元数据。
     pub fn mark_cancelled(&self, id: &str) -> Result<Transfer, String> {
         let Ok(mut rt_g) = self.inner.rt.lock() else {
             return Err("状态锁不可用".into());
@@ -642,8 +818,20 @@ impl AppState {
         let Some(idx) = rt.transfers.iter().rposition(|t| t.id == id) else {
             return Err("未找到该传输记录".into());
         };
-        if rt.transfers[idx].state != TransferState::Active {
-            return Ok(rt.transfers[idx].clone());
+        let is_receive = rt.transfers[idx].is_receive();
+        let cancellable = rt.transfers[idx].state == TransferState::Active
+            || (is_receive && rt.transfers[idx].state.is_resumable());
+        if !cancellable {
+            let upload_id = if is_receive {
+                Some(rt.transfers[idx].item_id.clone())
+            } else {
+                None
+            };
+            let done = rt.transfers[idx].clone();
+            if let Some(uid) = upload_id {
+                self.remove_upload_files(&uid);
+            }
+            return Ok(done);
         }
         let now = util::now_ms();
         if let Some(seg) = rt.live.remove(id) {
@@ -661,6 +849,10 @@ impl AppState {
             t.refresh_avg();
         }
         let done = rt.transfers[idx].clone();
+        if is_receive {
+            // 清理未完成的上传分块与元数据（收件箱里已完成的文件不受影响）
+            self.remove_upload_files(&done.item_id);
+        }
         append_event(&self.inner.logs_dir, &done, "cancel", "用户取消传输");
         persist_transfers(&self.inner.data_dir, &rt.transfers);
         Ok(done)
@@ -679,6 +871,674 @@ impl AppState {
     pub fn transfer_by_id(&self, id: &str) -> Option<Transfer> {
         let rt = self.inner.rt.lock().ok()?;
         rt.transfers.iter().find(|t| t.id == id).cloned()
+    }
+
+    // ------------------------------------------------------------------ 电脑端接收（网页上传 → 收件箱）
+
+    fn upload_meta_path(&self, id: &str) -> PathBuf {
+        self.uploads_dir().join(format!("{id}.json"))
+    }
+
+    pub fn upload_part_path(&self, id: &str) -> PathBuf {
+        self.uploads_dir().join(format!("{id}.part"))
+    }
+
+    fn load_upload_meta(&self, id: &str) -> Option<UploadMeta> {
+        fs::read(self.upload_meta_path(id))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+    }
+
+    fn save_upload_meta(&self, meta: &UploadMeta) {
+        let _ = fs::create_dir_all(self.uploads_dir());
+        if let Ok(json) = serde_json::to_vec_pretty(meta) {
+            let tmp = self.uploads_dir().join(format!("{}.json.tmp", meta.id));
+            if fs::write(&tmp, json).is_ok() {
+                let _ = fs::rename(&tmp, self.upload_meta_path(&meta.id));
+            }
+        }
+    }
+
+    fn remove_upload_files(&self, upload_id: &str) {
+        if !is_valid_upload_id(upload_id) {
+            return;
+        }
+        let _ = fs::remove_file(self.upload_meta_path(upload_id));
+        let _ = fs::remove_file(self.upload_part_path(upload_id));
+        let _ = fs::remove_file(self.uploads_dir().join(format!("{upload_id}.json.tmp")));
+    }
+
+    /// 校正分块文件，使其长度与元数据里已提交的 `received` 一致：
+    /// 未提交的半块（连接中断 / 进程崩溃留下的尾巴）会被截掉；文件缺失则进度归零。
+    fn reconcile_upload_disk(&self, meta: &mut UploadMeta) -> Result<(), String> {
+        let _ = fs::create_dir_all(self.uploads_dir());
+        let part = self.upload_part_path(&meta.id);
+        let mut changed = false;
+        match fs::metadata(&part) {
+            Ok(m) if m.is_file() => {
+                let len = m.len();
+                if len != meta.received {
+                    let target = meta.received.min(meta.size);
+                    let f = OpenOptions::new()
+                        .write(true)
+                        .open(&part)
+                        .map_err(|e| format!("打开分块文件失败：{e}"))?;
+                    f.set_len(target)
+                        .map_err(|e| format!("校正分块文件失败：{e}"))?;
+                    if meta.received != target {
+                        meta.received = target;
+                        changed = true;
+                    }
+                }
+            }
+            _ => {
+                let f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&part)
+                    .map_err(|e| format!("创建分块文件失败：{e}"))?;
+                let _ = f.set_len(0);
+                if meta.received != 0 {
+                    meta.received = 0;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            meta.updated_at = util::now_ms();
+            self.save_upload_meta(meta);
+        }
+        Ok(())
+    }
+
+    /// 初始化一次网页上传：创建上传会话、传输记录（direction = receive）与占位分块文件。
+    pub fn upload_init(&self, req: InitUpload) -> Result<UploadStatus, UploadInitError> {
+        if !self.accept_uploads() {
+            return Err(UploadInitError::Disabled);
+        }
+        if req.size > MAX_UPLOAD_SIZE {
+            return Err(UploadInitError::TooLarge);
+        }
+        let raw = req.name.trim();
+        if raw.is_empty() || raw.chars().count() > 1024 {
+            return Err(UploadInitError::InvalidName);
+        }
+        let safe_name = util::sanitize_upload_name(raw);
+        let inbox = self.inbox_dir();
+        let uploads = self.uploads_dir();
+        let _ = fs::create_dir_all(&inbox);
+        let _ = fs::create_dir_all(&uploads);
+
+        let Ok(mut rt_g) = self.inner.rt.lock() else {
+            return Err(UploadInitError::Io("状态锁不可用".into()));
+        };
+        let rt = &mut *rt_g;
+        let now = util::now_ms();
+
+        let mut upload_id = String::new();
+        for _ in 0..16 {
+            rt.seq = rt.seq.wrapping_add(1);
+            let candidate = format!("up-{:x}-{:04x}", now, rt.seq & 0xffff);
+            if !self.upload_meta_path(&candidate).exists() {
+                upload_id = candidate;
+                break;
+            }
+        }
+        if upload_id.is_empty() {
+            return Err(UploadInitError::Io("无法生成上传会话 ID".into()));
+        }
+        rt.seq = rt.seq.wrapping_add(1);
+        let transfer_id = format!("tr-{:x}-{:04x}", now, rt.seq & 0xffff);
+
+        let meta = UploadMeta {
+            id: upload_id.clone(),
+            name: safe_name,
+            size: req.size,
+            received: 0,
+            created_at: now,
+            updated_at: now,
+            client_ip: req.client_ip.clone(),
+            device: req.device.clone(),
+            user_agent: req.user_agent.clone(),
+            transfer_id: transfer_id.clone(),
+        };
+        let part = self.upload_part_path(&upload_id);
+        if let Err(e) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&part)
+        {
+            return Err(UploadInitError::Io(format!("创建分块文件失败：{e}")));
+        }
+        self.save_upload_meta(&meta);
+
+        let candidate_name = util::unique_file_name(&inbox, &meta.name);
+        rt.transfers.push(Transfer {
+            id: transfer_id.clone(),
+            item_id: upload_id.clone(),
+            file_name: candidate_name.clone(),
+            total_size: req.size,
+            transferred: 0,
+            state: TransferState::Active,
+            client_ip: req.client_ip.clone(),
+            device: req.device.clone(),
+            user_agent: req.user_agent.clone(),
+            session: Some(upload_id.clone()),
+            started_at: now,
+            updated_at: now,
+            finished_at: None,
+            speed_bps: 0.0,
+            avg_bps: 0.0,
+            segments: 0,
+            resumed_from: 0,
+            resumed_count: 0,
+            initial_offset: 0,
+            last_error: None,
+            mode: "upload".into(),
+            version: String::new(),
+            direction: "receive".into(),
+        });
+        prune_transfers(&mut rt.transfers);
+
+        // 空文件：没有分块可传，直接落盘到收件箱并标记完成。
+        if req.size == 0 {
+            let final_name = util::unique_file_name(&inbox, &meta.name);
+            if let Err(e) = fs::rename(&part, inbox.join(&final_name)) {
+                let _ = fs::remove_file(&part);
+                let _ = fs::remove_file(self.upload_meta_path(&upload_id));
+                if let Some(pos) = rt.transfers.iter().rposition(|t| t.id == transfer_id) {
+                    rt.transfers.remove(pos);
+                }
+                return Err(UploadInitError::Io(format!("保存到收件箱失败：{e}")));
+            }
+            let _ = fs::remove_file(self.upload_meta_path(&upload_id));
+            let done_now = util::now_ms();
+            let (status, tc) = if let Some(idx) = rt.transfers.iter().rposition(|t| t.id == transfer_id) {
+                let t = &mut rt.transfers[idx];
+                t.file_name = final_name.clone();
+                t.transferred = 0;
+                t.state = TransferState::Completed;
+                t.finished_at = Some(done_now);
+                t.updated_at = done_now;
+                t.last_error = None;
+                t.refresh_avg();
+                (upload_status_from(t), t.clone())
+            } else {
+                return Err(UploadInitError::Io("传输记录丢失".into()));
+            };
+            append_event(
+                &self.inner.logs_dir,
+                &tc,
+                "complete",
+                "已保存到电脑收件箱（空文件）",
+            );
+            persist_transfers(&self.inner.data_dir, &rt.transfers);
+            return Ok(status);
+        }
+
+        if let Some(t) = rt
+            .transfers
+            .iter()
+            .rev()
+            .find(|t| t.id == transfer_id)
+            .cloned()
+        {
+            append_event(
+                &self.inner.logs_dir,
+                &t,
+                "start",
+                "等待局域网设备发送文件到电脑收件箱",
+            );
+        }
+        persist_transfers(&self.inner.data_dir, &rt.transfers);
+        Ok(UploadStatus {
+            upload_id,
+            transfer_id,
+            name: candidate_name,
+            size: req.size,
+            received: 0,
+            state: TransferState::Active,
+            completed: false,
+        })
+    }
+
+    /// 查询上传会话状态（刷新页面 / 断线重连后用来对齐服务器进度）。
+    pub fn upload_status(&self, upload_id: &str) -> Option<UploadStatus> {
+        if !is_valid_upload_id(upload_id) {
+            return None;
+        }
+        let Ok(mut rt_g) = self.inner.rt.lock() else {
+            return None;
+        };
+        let rt = &mut *rt_g;
+        let Some(idx) = rt
+            .transfers
+            .iter()
+            .rposition(|t| t.item_id == upload_id && t.is_receive())
+        else {
+            return None;
+        };
+        let state = rt.transfers[idx].state;
+        if matches!(state, TransferState::Completed | TransferState::Cancelled) {
+            return Some(upload_status_from(&rt.transfers[idx]));
+        }
+        let tid = rt.transfers[idx].id.clone();
+        let live = rt.live.contains_key(&tid);
+        let mut meta = self.load_upload_meta(upload_id)?;
+        if live {
+            return Some(UploadStatus {
+                upload_id: upload_id.to_string(),
+                transfer_id: tid,
+                name: meta.name,
+                size: meta.size,
+                received: meta.received,
+                state,
+                completed: false,
+            });
+        }
+        // 无在途分块：把分块文件校正到已提交进度，并同步传输记录
+        let _ = self.reconcile_upload_disk(&mut meta);
+        let received = meta.received.min(meta.size);
+        let now = util::now_ms();
+        let mut demoted: Option<Transfer> = None;
+        {
+            let t = &mut rt.transfers[idx];
+            let idle_ms = now.saturating_sub(t.updated_at);
+            if t.transferred != received {
+                t.transferred = received;
+                t.updated_at = now;
+            }
+            // 停在分块边界的「传输中」：暂停 / 关页 / 断网后没有在途分块，
+            // 空闲超过阈值就把记录归为可续传，下一次 PUT 才会按续传记账。
+            if t.state == TransferState::Active && idle_ms >= UPLOAD_IDLE_INTERRUPT_MS {
+                t.state = TransferState::Interrupted;
+                t.speed_bps = 0.0;
+                t.updated_at = now;
+                t.last_error = None;
+                demoted = Some(t.clone());
+            }
+        }
+        if let Some(t) = &demoted {
+            append_event(&self.inner.logs_dir, t, "interrupted", "上传已暂停或连接已中断，等待续传");
+            persist_transfers(&self.inner.data_dir, &rt.transfers);
+        } else if rt.transfers[idx].transferred != received {
+            persist_transfers(&self.inner.data_dir, &rt.transfers);
+        }
+        let t = &rt.transfers[idx];
+        Some(UploadStatus {
+            upload_id: upload_id.to_string(),
+            transfer_id: tid,
+            name: meta.name,
+            size: meta.size,
+            received,
+            state: t.state,
+            completed: false,
+        })
+    }
+
+    /// 开始写入一个上传分块：校验偏移、占用实时分段，并让传输记录进入「传输中」。
+    pub fn upload_begin_chunk(
+        &self,
+        upload_id: &str,
+        offset: u64,
+        len: u64,
+        client_ip: &str,
+        device: &str,
+        user_agent: &str,
+    ) -> Result<UploadChunkHandle, UploadChunkError> {
+        if !is_valid_upload_id(upload_id) {
+            return Err(UploadChunkError::NotFound);
+        }
+        let Ok(mut rt_g) = self.inner.rt.lock() else {
+            return Err(UploadChunkError::Io("状态锁不可用".into()));
+        };
+        let rt = &mut *rt_g;
+        let Some(idx) = rt
+            .transfers
+            .iter()
+            .rposition(|t| t.item_id == upload_id && t.is_receive())
+        else {
+            return Err(UploadChunkError::NotFound);
+        };
+        let tid = rt.transfers[idx].id.clone();
+        match rt.transfers[idx].state {
+            TransferState::Cancelled | TransferState::Completed => {
+                return Err(UploadChunkError::Finished(rt.transfers[idx].state));
+            }
+            _ => {}
+        }
+        if rt.live.contains_key(&tid) {
+            return Err(UploadChunkError::Busy);
+        }
+        let mut meta = self.load_upload_meta(upload_id).ok_or(UploadChunkError::NotFound)?;
+        self.reconcile_upload_disk(&mut meta)
+            .map_err(UploadChunkError::Io)?;
+        if offset != meta.received {
+            // 把校正后的进度同步回传输记录，方便界面展示真实断点
+            if rt.transfers[idx].transferred != meta.received {
+                rt.transfers[idx].transferred = meta.received;
+                rt.transfers[idx].updated_at = util::now_ms();
+                persist_transfers(&self.inner.data_dir, &rt.transfers);
+            }
+            return Err(UploadChunkError::OffsetMismatch {
+                received: meta.received,
+            });
+        }
+        if len == 0
+            || offset >= meta.size
+            || offset.checked_add(len).map_or(true, |end| end > meta.size)
+        {
+            return Err(UploadChunkError::InvalidRange { size: meta.size });
+        }
+
+        let now = util::now_ms();
+        let mut action: Option<&str> = None;
+        let mut detail = String::new();
+        {
+            let t = &mut rt.transfers[idx];
+            let prev_state = t.state;
+            if prev_state.is_resumable() {
+                if offset > 0 {
+                    t.resumed_count = t.resumed_count.saturating_add(1);
+                    t.resumed_from = offset;
+                    action = Some("resume");
+                    detail = format!("从 {} 断点续传（接收）", util::format_size(offset));
+                } else {
+                    action = Some("start");
+                    detail = "重新开始接收文件".into();
+                }
+            }
+            t.transferred = offset;
+            t.state = TransferState::Active;
+            t.segments = t.segments.saturating_add(1);
+            t.finished_at = None;
+            t.last_error = None;
+            t.speed_bps = 0.0;
+            t.updated_at = now;
+            t.client_ip = client_ip.to_string();
+            t.device = device.to_string();
+            t.user_agent = user_agent.to_string();
+            t.mode = "upload".into();
+        }
+
+        rt.generation = rt.generation.wrapping_add(1);
+        let generation = rt.generation;
+        let sent = Arc::new(AtomicU64::new(0));
+        rt.live.insert(
+            tid.clone(),
+            LiveSeg {
+                generation,
+                base: offset,
+                sent: Arc::clone(&sent),
+                total: meta.size,
+                last_bytes: offset,
+                last_sample: Instant::now(),
+                speed_ema: 0.0,
+            },
+        );
+
+        if let Some(act) = action {
+            if let Some(t) = rt.transfers.iter().find(|t| t.id == tid).cloned() {
+                append_event(&self.inner.logs_dir, &t, act, &detail);
+            }
+        }
+        persist_transfers(&self.inner.data_dir, &rt.transfers);
+        Ok(UploadChunkHandle {
+            transfer_id: tid,
+            generation,
+            sent,
+            base: offset,
+            size: meta.size,
+        })
+    }
+
+    fn fail_upload_locked(&self, rt: &mut Runtime, idx: usize, committed: u64, msg: &str) {
+        let now = util::now_ms();
+        let (tc, action, detail) = {
+            let t = &mut rt.transfers[idx];
+            t.transferred = committed.min(t.total_size);
+            t.state = TransferState::Failed;
+            t.finished_at = None;
+            t.speed_bps = 0.0;
+            t.updated_at = now;
+            t.last_error = Some(msg.to_string());
+            t.refresh_avg();
+            (t.clone(), "fail", msg.to_string())
+        };
+        append_event(&self.inner.logs_dir, &tc, action, &detail);
+        persist_transfers(&self.inner.data_dir, &rt.transfers);
+    }
+
+    /// 一个上传分块完整写入后调用：未收完则提交进度；收完则把分块文件移入收件箱并完成。
+    pub fn upload_finish_chunk(
+        &self,
+        transfer_id: &str,
+        generation: u64,
+        upload_id: &str,
+        end_offset: u64,
+    ) -> Result<UploadStatus, String> {
+        let mut rt_g = self
+            .inner
+            .rt
+            .lock()
+            .map_err(|_| "状态锁不可用".to_string())?;
+        let rt = &mut *rt_g;
+        let Some(seg) = rt.live.get(transfer_id) else {
+            return Err("上传分段已失效（可能已取消）".into());
+        };
+        if seg.generation != generation {
+            return Err("上传分段已失效（可能已取消）".into());
+        }
+        let base = seg.base;
+        let total = seg.total;
+        rt.live.remove(transfer_id);
+        let Some(idx) = rt.transfers.iter().rposition(|t| t.id == transfer_id) else {
+            return Err("未找到该传输记录".into());
+        };
+        if rt.transfers[idx].state == TransferState::Cancelled {
+            return Err("传输已被取消".into());
+        }
+        let Some(mut meta) = self.load_upload_meta(upload_id) else {
+            let _ = truncate_part(&self.upload_part_path(upload_id), base);
+            self.fail_upload_locked(rt, idx, base, "上传会话元数据丢失");
+            return Err("上传会话不存在".into());
+        };
+        if base != meta.received || end_offset < base || end_offset > total {
+            let committed = meta.received.min(base).min(total);
+            let _ = truncate_part(&self.upload_part_path(upload_id), committed);
+            self.fail_upload_locked(rt, idx, committed, "上传进度与服务器不一致，请重试");
+            return Err("上传进度与服务器不一致".into());
+        }
+
+        if end_offset >= total {
+            let inbox = self.inbox_dir();
+            let _ = fs::create_dir_all(&inbox);
+            let final_name = util::unique_file_name(&inbox, &meta.name);
+            let part = self.upload_part_path(upload_id);
+            if let Err(e) = fs::rename(&part, inbox.join(&final_name)) {
+                let _ = truncate_part(&part, base);
+                self.fail_upload_locked(rt, idx, base, &format!("保存到收件箱失败：{e}"));
+                return Err(format!("保存到收件箱失败：{e}"));
+            }
+            let _ = fs::remove_file(self.upload_meta_path(upload_id));
+            let now = util::now_ms();
+            let (status, tc) = {
+                let t = &mut rt.transfers[idx];
+                t.file_name = final_name.clone();
+                t.transferred = total;
+                t.state = TransferState::Completed;
+                t.finished_at = Some(now);
+                t.updated_at = now;
+                t.speed_bps = 0.0;
+                t.last_error = None;
+                t.refresh_avg();
+                (
+                    UploadStatus {
+                        upload_id: upload_id.to_string(),
+                        transfer_id: transfer_id.to_string(),
+                        name: final_name,
+                        size: total,
+                        received: total,
+                        state: TransferState::Completed,
+                        completed: true,
+                    },
+                    t.clone(),
+                )
+            };
+            append_event(&self.inner.logs_dir, &tc, "complete", "已保存到电脑收件箱");
+            persist_transfers(&self.inner.data_dir, &rt.transfers);
+            return Ok(status);
+        }
+
+        // 未收完：提交本分块
+        meta.received = end_offset;
+        meta.updated_at = util::now_ms();
+        self.save_upload_meta(&meta);
+        let now = util::now_ms();
+        let (display_name, state) = {
+            let t = &mut rt.transfers[idx];
+            t.transferred = end_offset;
+            t.speed_bps = 0.0;
+            t.updated_at = now;
+            t.state = TransferState::Active;
+            t.finished_at = None;
+            t.last_error = None;
+            (t.file_name.clone(), t.state)
+        };
+        persist_transfers(&self.inner.data_dir, &rt.transfers);
+        Ok(UploadStatus {
+            upload_id: upload_id.to_string(),
+            transfer_id: transfer_id.to_string(),
+            name: display_name,
+            size: total,
+            received: end_offset,
+            state,
+            completed: false,
+        })
+    }
+
+    /// 上传分块被中止 / 连接断开 / 写入出错时调用：回滚未提交的半块，保留断点。
+    pub fn upload_abort_chunk(
+        &self,
+        transfer_id: &str,
+        generation: u64,
+        upload_id: &str,
+        base: u64,
+        error: Option<String>,
+    ) {
+        let Ok(mut rt_g) = self.inner.rt.lock() else {
+            return;
+        };
+        let rt = &mut *rt_g;
+        let Some(seg) = rt.live.get(transfer_id) else {
+            return;
+        };
+        if seg.generation != generation {
+            return;
+        }
+        let seg_base = seg.base;
+        rt.live.remove(transfer_id);
+        let Some(idx) = rt.transfers.iter().rposition(|t| t.id == transfer_id) else {
+            return;
+        };
+        if matches!(
+            rt.transfers[idx].state,
+            TransferState::Cancelled | TransferState::Completed
+        ) {
+            return;
+        }
+        let base = base.min(seg_base);
+
+        // 回滚未提交的半块；元数据进度若与分块起点不一致，以较小值为准
+        let mut committed = base;
+        let mut error = error;
+        if let Some(mut meta) = self.load_upload_meta(upload_id) {
+            if meta.received != base {
+                committed = meta.received.min(base);
+                meta.received = committed;
+                meta.updated_at = util::now_ms();
+                self.save_upload_meta(&meta);
+            }
+        }
+        if let Err(e) = truncate_part(&self.upload_part_path(upload_id), committed) {
+            if error.is_none() {
+                error = Some(format!("回滚分块文件失败：{e}"));
+            }
+        }
+
+        let now = util::now_ms();
+        let (tc, action, detail) = {
+            let t = &mut rt.transfers[idx];
+            t.transferred = committed.min(t.total_size);
+            t.speed_bps = 0.0;
+            t.updated_at = now;
+            t.finished_at = None;
+            let (st, action, detail) = match error {
+                Some(msg) => (TransferState::Failed, "fail", msg),
+                None => (
+                    TransferState::Interrupted,
+                    "interrupted",
+                    "上传连接中断（可续传）".to_string(),
+                ),
+            };
+            t.state = st;
+            t.last_error = Some(detail.clone());
+            t.refresh_avg();
+            (t.clone(), action, detail)
+        };
+        append_event(&self.inner.logs_dir, &tc, action, &detail);
+        persist_transfers(&self.inner.data_dir, &rt.transfers);
+    }
+
+    /// 取消一次网页上传（按上传会话 ID）：清理分块文件并把传输记录标记为已取消。
+    pub fn upload_cancel(&self, upload_id: &str) -> Result<Option<Transfer>, String> {
+        if !is_valid_upload_id(upload_id) {
+            return Err("上传会话不存在".into());
+        }
+        let tid = {
+            let rt = self
+                .inner
+                .rt
+                .lock()
+                .map_err(|_| "状态锁不可用".to_string())?;
+            rt.transfers
+                .iter()
+                .rev()
+                .find(|t| t.item_id == upload_id && t.is_receive())
+                .map(|t| t.id.clone())
+        };
+        match tid {
+            Some(tid) => {
+                let res = self.mark_cancelled(&tid);
+                self.remove_upload_files(upload_id);
+                match res {
+                    Ok(t) => Ok(Some(t)),
+                    Err(_) => Ok(None),
+                }
+            }
+            None => {
+                self.remove_upload_files(upload_id);
+                Ok(None)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 收件箱
+
+    pub fn inbox_view(&self) -> InboxView {
+        scan_inbox(&self.inbox_dir())
+    }
+
+    /// 从收件箱删除一个已接收文件（只删 `data/inbox/` 下的普通文件）。
+    pub fn remove_inbox_item(&self, id: &str) -> Result<String, String> {
+        let view = scan_inbox(&self.inbox_dir());
+        let Some(item) = view.items.into_iter().find(|i| i.id == id) else {
+            return Err("收件箱中没有这个文件（可能已被移动或删除）".into());
+        };
+        fs::remove_file(self.inbox_dir().join(&item.name))
+            .map_err(|e| format!("删除失败：{e}"))?;
+        Ok(item.name)
     }
 
     // ------------------------------------------------------------------ 在线客户端
@@ -721,14 +1581,13 @@ impl AppState {
     pub fn snapshot(&self) -> Snapshot {
         self.tick_live();
         let library = self.refresh_library_if_stale();
+        let inbox = scan_inbox(&self.inbox_dir());
 
         let (active, history, clients, stats_rt) = {
             let mut rt = match self.inner.rt.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            let now = Instant::now();
-            let _ = now;
             let mut active: Vec<Transfer> = rt
                 .transfers
                 .iter()
@@ -746,14 +1605,20 @@ impl AppState {
             history.truncate(HISTORY_LIMIT);
             let mut clients: Vec<ClientInfo> = rt.clients.values().cloned().collect();
             clients.sort_by(|a, b| b.connected_at.cmp(&a.connected_at));
+            let sent_count = rt
+                .transfers
+                .iter()
+                .filter(|t| t.state == TransferState::Completed && !t.is_receive())
+                .count();
+            let received_count = rt
+                .transfers
+                .iter()
+                .filter(|t| t.state == TransferState::Completed && t.is_receive())
+                .count();
             let stats_rt = Stats {
                 active_count: active.len(),
                 active_speed_bps: active.iter().map(|t| t.speed_bps).sum(),
-                completed_count: rt
-                    .transfers
-                    .iter()
-                    .filter(|t| t.state == TransferState::Completed)
-                    .count(),
+                completed_count: sent_count + received_count,
                 interrupted_count: rt
                     .transfers
                     .iter()
@@ -763,6 +1628,10 @@ impl AppState {
                 online_clients: clients.len(),
                 library_count: library.items.len(),
                 library_bytes: library.total_bytes,
+                sent_count,
+                received_count,
+                inbox_count: inbox.items.len(),
+                inbox_bytes: inbox.total_bytes,
             };
             rt.clients.retain(|_, c| util::now_ms() - c.last_seen < 60_000);
             (active, history, clients, stats_rt)
@@ -781,18 +1650,94 @@ impl AppState {
             library_dir: util::display_path(&self.inner.library_dir),
             logs_dir: util::display_path(&self.inner.logs_dir),
             data_dir: util::display_path(&self.inner.data_dir),
+            accept_uploads: self.accept_uploads(),
+            inbox_dir: util::display_path(&self.inner.data_dir.join("inbox")),
             os: std::env::consts::OS.to_string(),
         };
 
         Snapshot {
             server,
             library,
+            inbox,
             active,
             history,
             clients,
             stats: stats_rt,
             symlink_ok: self.symlink_ok(),
             generated_at: util::now_ms(),
+        }
+    }
+}
+
+/// 扫描收件箱目录：只列出普通文件（子目录忽略），按修改时间倒序。
+pub fn scan_inbox(dir: &Path) -> InboxView {
+    let mut view = InboxView {
+        dir: util::display_path(dir),
+        refreshed_at: util::now_ms(),
+        ..Default::default()
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return view;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified_at = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        view.items.push(InboxItem {
+            id: util::item_id(&name),
+            ext: util::ext_of(&name),
+            size: meta.len(),
+            modified_at,
+            name,
+        });
+    }
+    view.items.sort_by(|a, b| {
+        b.modified_at
+            .cmp(&a.modified_at)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    view.total_bytes = view.items.iter().map(|i| i.size).sum();
+    view
+}
+
+/// 启动时清理没有对应可续传传输记录的上传分块 / 元数据（例如历史记录被裁剪掉的残留）。
+fn cleanup_orphan_uploads(uploads_dir: &Path, transfers: &[Transfer]) {
+    let Ok(entries) = fs::read_dir(uploads_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let stem = name
+            .strip_suffix(".json.tmp")
+            .or_else(|| name.strip_suffix(".json"))
+            .or_else(|| name.strip_suffix(".part"));
+        let Some(stem) = stem else {
+            continue;
+        };
+        if !is_valid_upload_id(stem) {
+            continue;
+        }
+        let alive = transfers.iter().any(|t| {
+            t.is_receive()
+                && t.item_id == stem
+                && (t.state == TransferState::Active || t.state.is_resumable())
+        });
+        if !alive {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -901,6 +1846,7 @@ fn append_event(logs_dir: &Path, t: &Transfer, action: &str, detail: &str) {
         segments: t.segments,
         resumed_from: t.resumed_from,
         detail: detail.to_string(),
+        direction: t.direction.clone(),
     };
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
@@ -916,11 +1862,13 @@ fn append_event(logs_dir: &Path, t: &Transfer, action: &str, detail: &str) {
         .append(true)
         .open(logs_dir.join("transfers.log"))
     {
+        let dir_tag = if t.is_receive() { "[接收]" } else { "" };
         let _ = writeln!(
             f,
-            "[{}] [{}] {} · {} / {} ({:.1}%) · {} ({}) · 分段 {} · 续传自 {} · {} (#{})",
+            "[{}] [{}]{} {} · {} / {} ({:.1}%) · {} ({}) · 分段 {} · 续传自 {} · {} (#{})",
             util::format_datetime(ev.ts),
             action_label_zh(action),
+            dir_tag,
             t.file_name,
             util::format_size(t.transferred),
             util::format_size(t.total_size),

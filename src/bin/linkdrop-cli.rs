@@ -204,6 +204,7 @@ fn run_web(app_state: AppState, preferred_port: u16) {
                     }
                 }
                 println!("  内容库目录：{}", util::display_path(app_state.library_dir()));
+                println!("  收件箱目录：{}", util::display_path(&app_state.inbox_dir()));
                 println!("  传输日志：{}", util::display_path(&app_state.events_path()));
                 if !app_state.symlink_ok() {
                     println!("  提示：{}", app_state.symlink_note());

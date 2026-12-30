@@ -315,6 +315,78 @@ pub fn ascii_fallback_name(name: &str) -> String {
     }
 }
 
+/// 清理网页上传文件名：去掉路径部分与非法字符，规避 Windows 保留设备名与结尾点/空格。
+/// 结果永远不会包含路径分隔符，也不能为空。
+pub fn sanitize_upload_name(raw: &str) -> String {
+    // 只取最后一段文件名，杜绝路径穿越（同时兼容 / 与 \）
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let mut cleaned: String = base
+        .chars()
+        .map(|ch| match ch {
+            c if (c as u32) < 0x20 || c == '\u{7f}' => '_',
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+            c => c,
+        })
+        .collect();
+    // Windows 会吃掉结尾的点和空格
+    while cleaned.ends_with('.') || cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    let cleaned = cleaned.trim_start().to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return "未命名文件".into();
+    }
+
+    // 限制长度（按字符），尽量保留扩展名
+    const MAX_CHARS: usize = 160;
+    let mut name = cleaned;
+    if name.chars().count() > MAX_CHARS {
+        let ext = ext_of(&name);
+        let suffix = if ext.is_empty() {
+            String::new()
+        } else {
+            format!(".{ext}")
+        };
+        let keep = MAX_CHARS.saturating_sub(suffix.chars().count()).max(1);
+        let stem: String = name.chars().take(keep).collect();
+        let stem = stem.trim_end_matches(['.', ' ']).to_string();
+        name = format!("{stem}{suffix}");
+    }
+
+    // Windows 保留设备名（CON / PRN / AUX / NUL / COM1-9 / LPT1-9）：在主干后加下划线
+    let (stem, rest) = match name.find('.') {
+        Some(i) => (&name[..i], &name[i..]),
+        None => (name.as_str(), ""),
+    };
+    let upper = stem.trim().to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && upper.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return format!("{stem}_{rest}");
+    }
+    name
+}
+
+/// 在目录里为一个新文件挑选不冲突的名字：`name`、`name (2).ext`、`name (3).ext` …
+pub fn unique_file_name(dir: &Path, name: &str) -> String {
+    if !dir.join(name).exists() {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    for n in 2..100_000u32 {
+        let candidate = format!("{stem} ({n}){ext}");
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{stem}-{}{ext}", now_ms())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +440,43 @@ mod tests {
         assert_eq!(ext_of("a.tar.gz"), "gz");
         assert_eq!(ext_of("README"), "");
         assert_eq!(normalize_ip("::1"), "127.0.0.1");
+    }
+
+    #[test]
+    fn upload_names_are_sanitized() {
+        assert_eq!(sanitize_upload_name("报告 2026.pdf"), "报告 2026.pdf");
+        assert_eq!(sanitize_upload_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_upload_name(r"C:\Users\a\照片.jpg"), "照片.jpg");
+        assert_eq!(sanitize_upload_name("a<b>:c\"d|e?f*g.txt"), "a_b__c_d_e_f_g.txt");
+        assert_eq!(sanitize_upload_name("trailing...  "), "trailing");
+        assert_eq!(sanitize_upload_name(".."), "未命名文件");
+        assert_eq!(sanitize_upload_name("   "), "未命名文件");
+        assert_eq!(sanitize_upload_name("CON"), "CON_");
+        assert_eq!(sanitize_upload_name("con.txt"), "con_.txt");
+        assert_eq!(sanitize_upload_name("COM1.log"), "COM1_.log");
+        assert_eq!(sanitize_upload_name("COM10.log"), "COM10.log");
+        let long = format!("{}.txt", "长".repeat(300));
+        let safe = sanitize_upload_name(&long);
+        assert!(safe.chars().count() <= 160);
+        assert!(safe.ends_with(".txt"));
+    }
+
+    #[test]
+    fn unique_names_append_counter() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(".runtime")
+            .join("test-tmp")
+            .join(format!("unique-{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(unique_file_name(&base, "a.txt"), "a.txt");
+        std::fs::write(base.join("a.txt"), b"1").unwrap();
+        assert_eq!(unique_file_name(&base, "a.txt"), "a (2).txt");
+        std::fs::write(base.join("a (2).txt"), b"2").unwrap();
+        assert_eq!(unique_file_name(&base, "a.txt"), "a (3).txt");
+        assert_eq!(unique_file_name(&base, "noext"), "noext");
+        std::fs::write(base.join("noext"), b"x").unwrap();
+        assert_eq!(unique_file_name(&base, "noext"), "noext (2)");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

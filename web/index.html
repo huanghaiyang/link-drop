@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#070d18" />
-    <meta name="description" content="LinkDrop 链传 · 通过局域网与网页安全传输内容库文件（软链接白名单 / 断点续传 / 实时进度 / 传输日志）" />
+    <meta name="description" content="LinkDrop 链传 · 通过局域网与网页安全互传文件（软链接白名单 / 网页发送到电脑收件箱 / 断点续传 / 实时进度 / 传输日志）" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>LinkDrop 链传 · 局域网文件传输</title>
   </head>
@@ -30,10 +30,11 @@
           </span>
           <span class="brand-text">
             <strong>LinkDrop <em>链传</em></strong>
-            <small>局域网文件传输 · 软链接白名单</small>
+            <small>局域网文件互传 · 软链接白名单</small>
           </span>
         </a>
         <nav class="topnav" aria-label="页面导航">
+          <a href="#send">发送到电脑</a>
           <a href="#library">内容库</a>
           <a href="#tasks">我的下载</a>
           <a href="#transfers">实时传输</a>
@@ -52,11 +53,12 @@
             <span class="pill mint">软链接白名单</span>
             <span class="pill blue">HTTP Range 断点续传</span>
             <span class="pill violet">实时进度 · 传输日志</span>
+            <span class="pill amber">电脑接收 · 收件箱</span>
           </div>
           <h1 id="heroName">LinkDrop 链传</h1>
           <p class="hero-sub" id="heroSub">正在获取主机信息…</p>
           <p class="lead">
-            局域网传文件，只传放进内容库的那几项。内容库里的每个条目都是指向真实文件的<strong>软链接</strong>：源文件留在原地，不复制、不上传；只有仍能通过软链接校验的文件才会被提供下载。网页端支持页内暂停 / 继续，下载器直连同样可断点续传。
+            局域网传文件，只传放进内容库的那几项。内容库里的每个条目都是指向真实文件的<strong>软链接</strong>：源文件留在原地，不复制、不上传；只有仍能通过软链接校验的文件才会被提供下载。网页端支持页内暂停 / 继续，下载器直连同样可断点续传；同一局域网的设备也能反过来把文件<strong>发送到这台电脑</strong>，自动保存到独立收件箱。
           </p>
           <div class="url-row">
             <span class="url-label">局域网访问</span>
@@ -65,6 +67,7 @@
             <a class="btn small primary" href="#library">浏览内容库</a>
           </div>
           <div class="hero-actions">
+            <a class="btn ghost small" href="#send">发送到电脑</a>
             <a class="btn ghost small" href="#tasks">我的下载</a>
             <a class="btn ghost small" href="#transfers">实时传输</a>
             <a class="btn ghost small" href="#logs">传输日志</a>
@@ -125,6 +128,36 @@
 
       <section class="stats" id="statCards" aria-label="运行统计"></section>
 
+      <section class="panel" id="send" aria-labelledby="sendTitle">
+        <div class="panel-head">
+          <div>
+            <h2 id="sendTitle">发送到电脑 <span class="count-badge" id="sendCount">0</span></h2>
+            <p>把当前设备上的文件直接传到这台电脑：按 2 MiB 分块直传，支持实时进度、暂停 / 继续、断点续传与取消；文件只会保存到电脑的<strong>收件箱</strong>（独立目录），不会进入内容库，也不会改动内容库里的源文件。</p>
+          </div>
+          <div class="panel-tools">
+            <button class="btn small primary" id="pickFilesBtn" type="button">选择文件发送</button>
+          </div>
+        </div>
+        <div id="sendNotice"></div>
+        <div class="dropzone" id="dropZone" tabindex="0" role="button" aria-label="拖拽文件到这里，或点击选择要发送的文件">
+          <span class="dropzone-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21V9"/><path d="M7 14l5-5 5 5"/><path d="M4 4h16"/></svg>
+          </span>
+          <strong>拖拽文件到这里，或点击选择要发送的文件</strong>
+          <small>可一次选择多个文件 · 每块 2 MiB · 刷新页面后重新选择同一个文件即可从断点继续</small>
+        </div>
+        <input id="sendFileInput" type="file" multiple hidden />
+        <input id="sendResumeInput" type="file" hidden />
+        <div id="sendList" class="send-list"></div>
+        <div class="inbox-box">
+          <div class="inbox-head">
+            <strong>电脑收件箱 <span class="count-badge" id="inboxCount">0</span></strong>
+            <span class="inbox-dir" id="inboxDir" title="收件箱目录"></span>
+          </div>
+          <div id="inboxList" class="inbox-list"></div>
+        </div>
+      </section>
+
       <section class="panel" id="library" aria-labelledby="libTitle">
         <div class="panel-head">
           <div>
@@ -159,7 +192,7 @@
           <div class="panel-head compact">
             <div>
               <h2>实时传输 <span class="count-badge" id="activeCount">0</span></h2>
-              <p>服务端实时快照（WebSocket 每 0.5 秒推送），包含网页端、浏览器直连与下载器的全部传输。</p>
+              <p>服务端实时快照（WebSocket 每 0.5 秒推送），包含内容库下载、浏览器直连与网页端发送到电脑的上传。</p>
             </div>
           </div>
           <div id="activeList"></div>
@@ -206,17 +239,17 @@
     <footer class="footer">
       <div class="footer-inner">
         <p>
-          <strong>传输规则</strong>：下载入口每次请求都会重新扫描内容库，确认条目仍是软链接且目标为普通文件；不提供上传、修改或删除源文件的接口；移出内容库只会删除软链接。
+          <strong>传输规则</strong>：下载入口每次请求都会重新扫描内容库，确认条目仍是软链接且目标为普通文件；网页端上传只能写入独立的收件箱目录（<code>data/inbox</code>），不会进入内容库，也不提供修改或删除源文件的接口；移出内容库只会删除软链接。
         </p>
         <p>
-          <strong>断点续传</strong>：页内下载通过分块 Range 请求与 <code>X-LinkDrop-Session</code> 会话合并为同一条传输记录；直连下载支持 <code>Range</code> / <code>If-Range</code>；文件在续传期间被替换时会返回 409 并作废旧断点。
+          <strong>断点续传</strong>：页内下载通过分块 Range 请求与 <code>X-LinkDrop-Session</code> 会话合并为同一条传输记录；直连下载支持 <code>Range</code> / <code>If-Range</code>；文件在续传期间被替换时会返回 409 并作废旧断点。「发送到电脑」按 2 MiB 分块 <code>PUT /api/uploads/{id}/data?offset=N</code>，服务端按偏移原子提交、未完成的半块自动回滚，暂停 / 断网 / 刷新或重启主机后都能从断点续传。
         </p>
-        <p class="footer-dim">LinkDrop 链传 · Rust + CPUI + Vite · 所有数据与日志都保存在主机数据目录内。</p>
+        <p class="footer-dim">LinkDrop 链传 · Rust + CPUI + Vite · 所有数据、收件箱与日志都保存在主机数据目录内。</p>
       </div>
     </footer>
 
     <div id="toasts" class="toasts" aria-live="polite" aria-atomic="false"></div>
-    <noscript>需要启用 JavaScript 才能浏览内容库与断点续传下载。</noscript>
+    <noscript>需要启用 JavaScript 才能浏览内容库、断点续传下载与发送文件到电脑。</noscript>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

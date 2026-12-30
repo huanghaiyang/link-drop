@@ -6,6 +6,11 @@ fn default_one() -> u32 {
     1
 }
 
+/// 传输方向缺省值：老记录（v1.0 及之前）都是「内容库 → 客户端」的发送方向。
+pub fn default_direction() -> String {
+    "send".into()
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferState {
@@ -72,7 +77,27 @@ pub struct LibraryView {
     pub refreshed_at: i64,
 }
 
-/// 一条传输记录（一次会话 / 一次下载），可跨多个 Range 分段续传。
+/// 收件箱里的一个已接收文件（`data/inbox/` 下的普通文件，独立于内容库）。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InboxItem {
+    /// 文件名的 FNV-1a 64 位十六进制。
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub modified_at: i64,
+    pub ext: String,
+}
+
+/// 电脑端收件箱视图：局域网设备通过网页端发送到本机的文件都落在这里。
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct InboxView {
+    pub dir: String,
+    pub items: Vec<InboxItem>,
+    pub total_bytes: u64,
+    pub refreshed_at: i64,
+}
+
+/// 一条传输记录（一次会话 / 一次下载或一次网页上传接收），可跨多个分块续传。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Transfer {
     pub id: String,
@@ -116,6 +141,9 @@ pub struct Transfer {
     /// 传输开始（或最近续传）时目标文件的版本令牌，用于校验续传一致性。
     #[serde(default)]
     pub version: String,
+    /// 传输方向：`send`（内容库 → 客户端）/ `receive`（客户端网页上传 → 电脑收件箱）。
+    #[serde(default = "default_direction")]
+    pub direction: String,
 }
 
 impl Transfer {
@@ -125,6 +153,11 @@ impl Transfer {
 
     pub fn is_active(&self) -> bool {
         self.state == TransferState::Active
+    }
+
+    /// 是否为「电脑端接收」方向的传输（网页上传到本机收件箱）。
+    pub fn is_receive(&self) -> bool {
+        self.direction == "receive"
     }
 
     /// 计算并填充平均速度。
@@ -161,6 +194,10 @@ pub struct ServerInfo {
     pub library_dir: String,
     pub logs_dir: String,
     pub data_dir: String,
+    /// 电脑端是否允许局域网设备通过网页端发送文件到收件箱。
+    pub accept_uploads: bool,
+    /// 收件箱目录（接收到的文件保存在这里，独立于内容库）。
+    pub inbox_dir: String,
     pub os: String,
 }
 
@@ -168,19 +205,27 @@ pub struct ServerInfo {
 pub struct Stats {
     pub active_count: usize,
     pub active_speed_bps: f64,
+    /// 已完成传输总数（发送 + 接收）。
     pub completed_count: usize,
     pub interrupted_count: usize,
-    /// 历史累计传输字节数（含进行中）。
+    /// 历史累计传输字节数（含进行中，发送 + 接收）。
     pub total_transferred: u64,
     pub online_clients: usize,
     pub library_count: usize,
     pub library_bytes: u64,
+    /// 已完成的发送（内容库 → 客户端）次数。
+    pub sent_count: usize,
+    /// 已完成的接收（网页上传 → 电脑收件箱）次数。
+    pub received_count: usize,
+    pub inbox_count: usize,
+    pub inbox_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub server: ServerInfo,
     pub library: LibraryView,
+    pub inbox: InboxView,
     pub active: Vec<Transfer>,
     pub history: Vec<Transfer>,
     pub clients: Vec<ClientInfo>,
@@ -206,4 +251,6 @@ pub struct TransferEvent {
     pub segments: u32,
     pub resumed_from: u64,
     pub detail: String,
+    #[serde(default = "default_direction")]
+    pub direction: String,
 }

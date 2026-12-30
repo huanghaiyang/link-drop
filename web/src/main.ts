@@ -1,6 +1,8 @@
 import "./style.css";
 import { DownloadManager, type DownloadTask } from "./downloader";
+import { UploadManager, type UploadTask } from "./uploader";
 import {
+  directionLabel,
   extOf,
   formatClock,
   formatElapsed,
@@ -12,7 +14,7 @@ import {
   percentOf,
   stateLabel,
 } from "./format";
-import type { ClientInfo, LibraryItem, LogsResponse, Snapshot, Transfer, TransferState } from "./types";
+import type { ClientInfo, InboxItem, LibraryItem, LogsResponse, Snapshot, Transfer, TransferState } from "./types";
 
 // ---------------------------------------------------------------------------
 // 基础工具
@@ -174,8 +176,13 @@ let logFilter = "all";
 let logLoading = false;
 const LOG_PAGE = 100;
 const dm = new DownloadManager();
+const um = new UploadManager();
 let taskSig = "";
 let taskRaf = 0;
+let sendRaf = 0;
+let resumeTargetId = "";
+let inboxSig: string | null = null;
+let sendNoticeSig = "";
 
 // ---------------------------------------------------------------------------
 // 渲染：顶栏 / 首屏 / 统计
@@ -198,7 +205,7 @@ function renderHeaderInfo(): void {
   $("lanUrl").textContent = lan;
   $("heroCopyLan").dataset.copyUrl = lan;
   document.title = `${s.name} · LinkDrop 链传`;
-  $("logPaths").textContent = `服务端将每次传输事件追加到 ${s.logs_dir}/transfers.jsonl 与 transfers.log（数据目录 ${s.data_dir}）；下方展示服务端保留的传输日志。`;
+  $("logPaths").textContent = `服务端将每次传输事件追加到 ${s.logs_dir}/transfers.jsonl 与 transfers.log（数据目录 ${s.data_dir}，收件箱 ${s.inbox_dir}）；下方展示服务端保留的下载与接收记录。`;
 }
 
 function statCard(tone: string, icon: string, label: string, value: string, sub: string): string {
@@ -226,7 +233,7 @@ function renderStats(): void {
       ICONS.check,
       "累计完成",
       `${s.completed_count} 次`,
-      `累计传输 ${formatSize(s.total_transferred)}`,
+      `发送 ${s.sent_count} · 接收 ${s.received_count} · 共 ${formatSize(s.total_transferred)}`,
     ),
     statCard(
       "amber",
@@ -236,6 +243,149 @@ function renderStats(): void {
       `可续传记录 ${s.interrupted_count} 条`,
     ),
   ].join("");
+}
+
+// ---------------------------------------------------------------------------
+// 渲染：发送到电脑（网页上传 → 电脑收件箱）
+// ---------------------------------------------------------------------------
+
+function uploadStatePill(t: UploadTask): string {
+  switch (t.state) {
+    case "waiting":
+      return `<span class="pill muted">排队中</span>`;
+    case "uploading":
+      return `<span class="pill blue">上传中</span>`;
+    case "paused":
+      return `<span class="pill amber">已暂停</span>`;
+    case "completed":
+      return `<span class="pill mint">已送达</span>`;
+    default:
+      return `<span class="pill red">失败</span>`;
+  }
+}
+
+function uploadCardHtml(t: UploadTask): string {
+  const visual = fileVisual(t.ext || extOf(t.name));
+  const active = t.state === "uploading";
+  const shown = active ? t.liveSent : t.received;
+  const pct = t.total === 0 ? (t.state === "completed" ? 100 : 0) : percentOf(shown, t.total);
+  const eta = active && t.speed > 1 ? formatClock(Math.max(0, t.total - t.liveSent) / t.speed) : "—";
+  const barClass = t.state === "waiting" ? "waiting" : t.state;
+  const repick = t.needsFile || !t.file;
+  let actions = "";
+  if (t.state === "uploading" || t.state === "waiting") {
+    actions = `<button class="btn small outline" type="button" data-act="upload-pause" data-id="${esc(t.id)}">${ICONS.pause}暂停</button>
+      <button class="btn small ghost" type="button" data-act="upload-cancel" data-id="${esc(t.id)}">${ICONS.x}取消</button>`;
+  } else if (t.state === "paused") {
+    actions = repick
+      ? `<button class="btn small primary" type="button" data-act="upload-repick" data-id="${esc(t.id)}">${ICONS.folder}重新选择文件继续</button>`
+      : `<button class="btn small primary" type="button" data-act="upload-resume" data-id="${esc(t.id)}">${ICONS.play}继续上传</button>`;
+    actions += `<button class="btn small ghost" type="button" data-act="upload-cancel" data-id="${esc(t.id)}">${ICONS.x}取消</button>`;
+  } else if (t.state === "error") {
+    actions = repick
+      ? `<button class="btn small primary" type="button" data-act="upload-repick" data-id="${esc(t.id)}">${ICONS.folder}重新选择文件继续</button>`
+      : `<button class="btn small primary" type="button" data-act="upload-resume" data-id="${esc(t.id)}">${ICONS.refresh}重试</button>`;
+    actions += `<button class="btn small ghost" type="button" data-act="upload-cancel" data-id="${esc(t.id)}">${ICONS.trash}移除</button>`;
+  } else {
+    actions = `<button class="btn small ghost" type="button" data-act="upload-remove" data-id="${esc(t.id)}">${ICONS.trash}移除</button>`;
+  }
+
+  let note = "";
+  if (t.state === "completed") {
+    const renamed = t.savedName && t.savedName !== t.name;
+    note = `<div class="task-note">已保存到电脑收件箱：<strong>${esc(t.savedName || t.name)}</strong>${renamed ? "（收件箱已有同名文件，自动改名，不会覆盖）" : ""}。</div>`;
+  } else if (repick && (t.state === "paused" || t.state === "error")) {
+    note = `<div class="task-note">刷新页面后浏览器无法再读取本地文件：请点击「重新选择文件继续」，选中同一个文件（${esc(t.name)} · ${formatSize(t.total)}）后即可从 ${formatSize(t.received)} 处接着传。</div>`;
+  } else if (active) {
+    note = `<div class="task-note">每块 2 MiB · 服务器已提交 ${formatSize(t.received)}；当前分块发送中，暂停 / 断网后可从断点续传。</div>`;
+  }
+
+  const meta = active
+    ? `<span>${formatSize(t.liveSent)} / ${formatSize(t.total)}</span>`
+    : `<span>${formatSize(t.received)} / ${formatSize(t.total)}</span>`;
+
+  return `<div class="task-card ${esc(barClass)}">
+    <div class="task-head">
+      <div class="file-icon tone-${visual.tone}">${visual.icon}</div>
+      <div class="task-title">
+        <strong title="${esc(t.name)}">${esc(t.name)}</strong>
+        <small>发送到电脑收件箱 · ${formatSize(t.total)}${t.uploadId ? ` · 会话 ${esc(t.uploadId)}` : ""}</small>
+      </div>
+      <div class="task-pills">${uploadStatePill(t)}</div>
+    </div>
+    <div class="bar ${esc(barClass)}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(pct)}"><i style="width:${pct.toFixed(1)}%"></i></div>
+    <div class="task-stats">
+      <span class="pct">${pct.toFixed(1)}%</span>
+      <span class="num">${meta}</span>
+      ${active ? `<span class="speed">${ICONS.zap} ${formatSpeed(t.speed)}</span><span class="num">剩余 ${eta}</span>` : ""}
+      <span class="spacer"></span>
+      <span>${t.total === 0 ? "空文件（0 字节）" : "分块 2 MiB · 最多 2 个并发"}</span>
+    </div>
+    ${t.error ? `<div class="task-error">${ICONS.warning} ${esc(t.error)}</div>` : ""}
+    ${note}
+    <div class="task-actions">${actions}</div>
+  </div>`;
+}
+
+function renderSendTasks(): void {
+  const tasks = um.list();
+  $("sendCount").textContent = String(tasks.length);
+  $("sendList").innerHTML = tasks.map(uploadCardHtml).join("");
+}
+
+function scheduleSendRender(): void {
+  if (sendRaf) return;
+  // 用定时器而不是 requestAnimationFrame：后台标签页 / 内嵌浏览器里 rAF 可能被挂起，
+  // 上传完成或进度变化时任务列表仍需及时刷新。
+  sendRaf = window.setTimeout(() => {
+    sendRaf = 0;
+    renderSendTasks();
+  }, 40);
+}
+
+function renderSendNotice(): void {
+  if (!snap) return;
+  const s = snap.server;
+  const sig = `${s.accept_uploads}|${s.inbox_dir}`;
+  if (sig === sendNoticeSig) return;
+  sendNoticeSig = sig;
+  const zone = $("dropZone");
+  zone.classList.toggle("disabled", !s.accept_uploads);
+  zone.setAttribute("aria-disabled", s.accept_uploads ? "false" : "true");
+  $("pickFilesBtn").toggleAttribute("disabled", !s.accept_uploads);
+  $("sendNotice").innerHTML = s.accept_uploads
+    ? `<div class="notice info">${ICONS.info}<div>收到的文件保存在电脑的收件箱目录 <code>${esc(s.inbox_dir)}</code>，独立于内容库；可以在主机 LinkDrop 的「收件箱」页签中查看、打开或删除，不会自动进入内容库。</div></div>`
+    : `<div class="notice warn">${ICONS.warning}<div><strong>电脑端已关闭「接收文件（收件箱）」功能</strong>，暂时不能发送。请在主机 LinkDrop 的「设置」里重新开启后再试。</div></div>`;
+}
+
+function inboxRowHtml(it: InboxItem): string {
+  const visual = fileVisual(it.ext || extOf(it.name));
+  return `<div class="inbox-row">
+    <div class="file-icon tone-${visual.tone}">${visual.icon}</div>
+    <div class="inbox-info">
+      <strong title="${esc(it.name)}">${esc(it.name)}</strong>
+      <small>${formatSize(it.size)} · ${esc(formatTimeCompact(it.modified_at))}</small>
+    </div>
+    <span class="pill mint direction-pill">已接收</span>
+  </div>`;
+}
+
+function renderInbox(): void {
+  if (!snap) return;
+  const inbox = snap.inbox;
+  $("inboxDir").textContent = inbox.dir;
+  $("inboxDir").title = `收件箱目录：${inbox.dir}`;
+  $("inboxCount").textContent = String(inbox.items.length);
+  const sig = inbox.items.map((it) => `${it.id}:${it.size}:${it.modified_at}`).join("|");
+  if (sig === inboxSig) return;
+  inboxSig = sig;
+  if (inbox.items.length === 0) {
+    $("inboxList").innerHTML = `<div class="inbox-empty">收件箱还是空的：在上方选择或拖入文件发送到这台电脑，送达后会出现在这里（保存在主机的收件箱目录，独立于内容库）。</div>`;
+    return;
+  }
+  const rows = inbox.items.slice(0, 12).map(inboxRowHtml).join("");
+  const foot = `<div class="inbox-foot">共 ${inbox.items.length} 个文件 · 合计 ${formatSize(inbox.total_bytes)}${inbox.items.length > 12 ? " · 仅展示最近 12 个" : ""} · 可在主机 LinkDrop 的「收件箱」页签中打开或删除</div>`;
+  $("inboxList").innerHTML = rows + foot;
 }
 
 // ---------------------------------------------------------------------------
@@ -463,6 +613,7 @@ function transferCardHtml(t: Transfer): string {
     t.state === "active"
       ? `<button class="btn small outline" type="button" data-act="cancel-transfer" data-id="${esc(t.id)}">${ICONS.x}取消</button>`
       : "";
+  const dirPill = `<span class="pill ${t.direction === "receive" ? "mint" : "blue"} direction-pill" title="${t.direction === "receive" ? "局域网设备发送到电脑收件箱" : "内容库文件发送到客户端"}">${directionLabel(t.direction)}</span>`;
   return `<div class="transfer-card">
     <div class="transfer-head">
       <div class="file-icon tone-${visual.tone}">${visual.icon}</div>
@@ -470,6 +621,7 @@ function transferCardHtml(t: Transfer): string {
         <strong title="${esc(t.file_name)}">${esc(t.file_name)}</strong>
         <small>${esc(t.device)} · ${esc(t.client_ip)} · ${esc(extra.join(" · "))}</small>
       </div>
+      ${dirPill}
       <span class="pill ${stateTone(t.state)}">${esc(stateLabel(t.state))}</span>
       ${action}
     </div>
@@ -492,7 +644,7 @@ function renderActive(): void {
     : emptyHtml(
         ICONS.download,
         "当前没有进行中的传输",
-        "把内容库里的下载链接发给同一局域网的朋友，或点击「页内下载」；传输一开始就会实时显示在这里。",
+        "把内容库里的下载链接发给同一局域网的朋友，或在网页端「发送到电脑」上传文件；传输一开始就会实时显示在这里。",
       );
 }
 
@@ -541,7 +693,7 @@ function logRowHtml(t: Transfer): string {
     <span class="log-time" title="${esc(formatTimeCompact(t.updated_at))}">${esc(formatTimeCompact(t.updated_at))}</span>
     <span class="log-state"><span class="pill ${tone}">${esc(stateLabel(t.state))}</span></span>
     <div class="log-file">
-      <strong title="${esc(t.file_name)}">${esc(t.file_name)}</strong>
+      <div class="log-name"><span class="pill ${t.direction === "receive" ? "mint" : "blue"} direction-pill">${directionLabel(t.direction)}</span><strong title="${esc(t.file_name)}">${esc(t.file_name)}</strong></div>
       <small title="${esc(extra.join(" · "))}">${esc(extra.join(" · "))}</small>
     </div>
     <div class="log-device">
@@ -563,7 +715,7 @@ function renderLogs(): void {
     : emptyHtml(
         ICONS.clock,
         "暂无符合条件的传输日志",
-        "当内容库文件开始被下载时，传输记录会实时出现在这里；切换上方筛选查看其他状态的记录。",
+        "当内容库文件被下载，或局域网设备在「发送到电脑」上传文件时，传输记录会实时出现在这里；切换上方筛选查看其他状态的记录。",
       );
   const more = $<HTMLButtonElement>("logMoreBtn");
   more.hidden = logs.length >= logsTotal || logs.length === 0;
@@ -597,6 +749,8 @@ function applySnapshot(next: Snapshot): void {
   snap = next;
   renderHeaderInfo();
   renderStats();
+  renderSendNotice();
+  renderInbox();
   renderLibNotice();
   renderLibrary();
   renderActive();
@@ -739,6 +893,30 @@ function handleAction(act: string, id: string): void {
     case "cancel-transfer":
       void cancelServerTransfer(id);
       break;
+    case "upload-pause":
+      um.pause(id);
+      break;
+    case "upload-resume":
+      um.resume(id);
+      break;
+    case "upload-cancel":
+      void um.cancel(id).then(() => {
+        toast("已取消上传并清理服务端分块", "info");
+        inboxSig = null;
+        void pollSnapshot();
+        void loadLogs(true);
+      });
+      break;
+    case "upload-remove":
+      um.remove(id);
+      break;
+    case "upload-repick": {
+      resumeTargetId = id;
+      const input = $<HTMLInputElement>("sendResumeInput");
+      input.value = "";
+      input.click();
+      break;
+    }
     default:
       break;
   }
@@ -799,6 +977,79 @@ function bindEvents(): void {
   });
 
   dm.onChange(() => scheduleTasksRender());
+  um.onChange(() => scheduleSendRender());
+
+  // 「发送到电脑」：选择文件 / 拖拽上传 / 刷新后续传时重新绑定本地文件
+  const sendFileInput = $<HTMLInputElement>("sendFileInput");
+  const sendResumeInput = $<HTMLInputElement>("sendResumeInput");
+  const pickFiles = (): void => {
+    if (!snap) return;
+    if (!snap.server.accept_uploads) {
+      toast("电脑端已关闭接收文件（收件箱）功能，请在主机设置中开启", "error");
+      return;
+    }
+    sendFileInput.click();
+  };
+  sendFileInput.addEventListener("change", () => {
+    const files = Array.from(sendFileInput.files || []);
+    sendFileInput.value = "";
+    if (files.length > 0) {
+      um.addFiles(files);
+      toast(`已加入 ${files.length} 个文件，开始发送到电脑`, "info");
+    }
+  });
+  sendResumeInput.addEventListener("change", () => {
+    const file = sendResumeInput.files && sendResumeInput.files[0];
+    sendResumeInput.value = "";
+    if (file && resumeTargetId) {
+      um.attachFile(resumeTargetId, file);
+      resumeTargetId = "";
+    }
+  });
+  $("pickFilesBtn").addEventListener("click", pickFiles);
+
+  const zone = $("dropZone");
+  zone.addEventListener("click", pickFiles);
+  zone.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      pickFiles();
+    }
+  });
+  let dragDepth = 0;
+  zone.addEventListener("dragenter", (ev: DragEvent) => {
+    ev.preventDefault();
+    dragDepth += 1;
+    zone.classList.add("dragging");
+  });
+  zone.addEventListener("dragover", (ev: DragEvent) => {
+    ev.preventDefault();
+    if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+  });
+  zone.addEventListener("dragleave", () => {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) zone.classList.remove("dragging");
+  });
+  zone.addEventListener("drop", (ev: DragEvent) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    dragDepth = 0;
+    zone.classList.remove("dragging");
+    if (snap && !snap.server.accept_uploads) {
+      toast("电脑端已关闭接收文件（收件箱）功能，请在主机设置中开启", "error");
+      return;
+    }
+    const files: File[] = [];
+    const dt = ev.dataTransfer;
+    if (dt && dt.files && dt.files.length > 0) files.push(...Array.from(dt.files));
+    if (files.length > 0) {
+      um.addFiles(files);
+      toast(`已加入 ${files.length} 个文件，开始发送到电脑`, "info");
+    }
+  });
+  // 避免文件拖到拖拽区外时被浏览器直接打开
+  window.addEventListener("dragover", (ev) => ev.preventDefault());
+  window.addEventListener("drop", (ev) => ev.preventDefault());
 
   // 平滑滚动到锚点（避免部分浏览器对 hashed anchor 的默认跳转被 sticky 顶栏遮挡）
   document.querySelectorAll<HTMLAnchorElement>('a[href^="#"]').forEach((a) => {
@@ -822,6 +1073,7 @@ function init(): void {
   bindEvents();
   renderConn();
   renderTasks();
+  renderSendTasks();
   void pollSnapshot();
   void loadLogs(true);
   connectWS();

@@ -16,17 +16,21 @@ use axum::extract::{ConnectInfo, Path, Query, State as AxState};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, on, post, MethodFilter};
+use axum::routing::{get, on, post, put, MethodFilter};
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::stream::unfold;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::net::TcpListener;
 
 use crate::model::Transfer;
-use crate::state::{AppState, BeginError, BeginSegment};
+use crate::state::{
+    AppState, BeginError, BeginSegment, InitUpload, UploadChunkError, UploadInitError,
+    MAX_UPLOAD_CHUNK,
+};
 use crate::util;
 
 /// 流式响应的分块大小（128 KiB）。
@@ -103,6 +107,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(api_health))
         .route("/api/library", get(api_library))
         .route("/api/transfers/{id}/cancel", post(api_cancel))
+        .route("/api/uploads/init", post(api_upload_init))
+        .route("/api/uploads/{id}", get(api_upload_status))
+        .route("/api/uploads/{id}/data", put(api_upload_chunk))
+        .route("/api/uploads/{id}/cancel", post(api_upload_cancel))
         .route(
             "/d/{id}",
             on(MethodFilter::GET.or(MethodFilter::HEAD), download_handler),
@@ -224,6 +232,298 @@ async fn api_cancel(
     match state.mark_cancelled(&id) {
         Ok(t) => Json(json!({ "ok": true, "transfer": t })).into_response(),
         Err(msg) => json_error(StatusCode::NOT_FOUND, "not_found", &msg),
+    }
+}
+
+fn client_meta(peer: &SocketAddr, headers: &HeaderMap) -> (String, String, String) {
+    let user_agent = header_str(headers, "user-agent")
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect::<String>();
+    let device = util::device_label(&user_agent);
+    let client_ip = util::normalize_ip(&peer.ip().to_string());
+    (client_ip, user_agent, device)
+}
+
+// ---------------------------------------------------------------------------
+// 电脑端接收文件：网页上传 → 收件箱（分块、断点续传、实时进度）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct UploadInitBody {
+    name: String,
+    size: u64,
+}
+
+async fn api_upload_init(
+    AxState(state): AxState<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<UploadInitBody>,
+) -> Response {
+    let (client_ip, user_agent, device) = client_meta(&peer, &headers);
+    let req = InitUpload {
+        name: body.name,
+        size: body.size,
+        client_ip,
+        user_agent,
+        device,
+    };
+    match state.upload_init(req) {
+        Ok(st) => Json(json!(st)).into_response(),
+        Err(UploadInitError::Disabled) => json_error(
+            StatusCode::FORBIDDEN,
+            "uploads_disabled",
+            "电脑端已关闭接收文件（收件箱）功能",
+        ),
+        Err(UploadInitError::InvalidName) => {
+            json_error(StatusCode::BAD_REQUEST, "invalid_name", "文件名无效")
+        }
+        Err(UploadInitError::TooLarge) => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "文件超过允许的最大大小",
+        ),
+        Err(UploadInitError::Io(msg)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", &msg)
+        }
+    }
+}
+
+async fn api_upload_status(
+    AxState(state): AxState<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.upload_status(&id) {
+        Some(st) => Json(json!(st)).into_response(),
+        None => json_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "上传会话不存在（可能已完成、已取消或已过期）",
+        ),
+    }
+}
+
+async fn api_upload_cancel(
+    AxState(state): AxState<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.upload_cancel(&id) {
+        Ok(t) => Json(json!({ "ok": true, "transfer": t })).into_response(),
+        Err(msg) => json_error(StatusCode::NOT_FOUND, "not_found", &msg),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadChunkQuery {
+    offset: Option<u64>,
+}
+
+/// 上传分块的收尾守卫：处理函数没有正常完成分块（连接中断、写入出错）时，
+/// 回滚未提交的半块并把传输记为「已中断 · 可续传」/「失败」。
+struct UploadGuard {
+    state: AppState,
+    transfer_id: String,
+    generation: u64,
+    upload_id: String,
+    base: u64,
+    sent: Arc<AtomicU64>,
+    /// 已交给 `upload_finish_chunk` 接管收尾。
+    finished: bool,
+    error: Option<String>,
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.state.upload_abort_chunk(
+            &self.transfer_id,
+            self.generation,
+            &self.upload_id,
+            self.base,
+            self.error.take(),
+        );
+    }
+}
+
+async fn api_upload_chunk(
+    AxState(state): AxState<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<UploadChunkQuery>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if !state.accept_uploads() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "uploads_disabled",
+            "电脑端已关闭接收文件（收件箱）功能",
+        );
+    }
+    let Some(offset) = q.offset else {
+        return json_error(StatusCode::BAD_REQUEST, "missing_offset", "缺少 offset 参数");
+    };
+    let Some(len) = header_str(&headers, "content-length").and_then(|s| s.parse::<u64>().ok())
+    else {
+        return json_error(
+            StatusCode::LENGTH_REQUIRED,
+            "length_required",
+            "上传分块必须提供 Content-Length",
+        );
+    };
+    if len == 0 {
+        return json_error(StatusCode::BAD_REQUEST, "empty_chunk", "上传分块不能为空");
+    }
+    if len > MAX_UPLOAD_CHUNK {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chunk_too_large",
+            "单个上传分块超过大小上限",
+        );
+    }
+    let (client_ip, user_agent, device) = client_meta(&peer, &headers);
+    let handle = match state.upload_begin_chunk(&id, offset, len, &client_ip, &device, &user_agent) {
+        Ok(h) => h,
+        Err(UploadChunkError::NotFound) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "上传会话不存在（可能已完成、已取消或已过期）",
+            );
+        }
+        Err(UploadChunkError::OffsetMismatch { received }) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "offset_mismatch",
+                    "received": received,
+                    "message": format!("续传偏移不一致，服务器已接收 {received} 字节"),
+                })),
+            )
+                .into_response();
+        }
+        Err(UploadChunkError::InvalidRange { size }) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_range",
+                &format!("分块范围超出文件大小（共 {size} 字节）"),
+            );
+        }
+        Err(UploadChunkError::Busy) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "busy",
+                    "message": "同一上传已有分块在传输中，请稍后重试",
+                })),
+            )
+                .into_response();
+        }
+        Err(UploadChunkError::Finished(st)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "finished",
+                    "state": st.code(),
+                    "message": "该上传已经结束",
+                })),
+            )
+                .into_response();
+        }
+        Err(UploadChunkError::Io(msg)) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", &msg);
+        }
+    };
+
+    let mut guard = UploadGuard {
+        state: state.clone(),
+        transfer_id: handle.transfer_id.clone(),
+        generation: handle.generation,
+        upload_id: id.clone(),
+        base: handle.base,
+        sent: Arc::clone(&handle.sent),
+        finished: false,
+        error: None,
+    };
+    let part_path = state.upload_part_path(&id);
+    let mut file = match tokio::fs::OpenOptions::new().write(true).open(&part_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            guard.error = Some(format!("打开分块文件失败：{e}"));
+            drop(guard);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", "打开分块文件失败");
+        }
+    };
+    if handle.base > 0 {
+        if let Err(e) = file.seek(SeekFrom::Start(handle.base)).await {
+            guard.error = Some(format!("定位分块文件失败：{e}"));
+            drop(file);
+            drop(guard);
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", "定位分块文件失败");
+        }
+    }
+
+    let mut stream = body.into_data_stream();
+    let mut written: u64 = 0;
+    let mut aborted = false;
+    let mut io_error: Option<String> = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(data) => {
+                if data.is_empty() {
+                    continue;
+                }
+                if written + data.len() as u64 > len {
+                    io_error = Some("上传数据超过 Content-Length".into());
+                    break;
+                }
+                if let Err(e) = file.write_all(&data).await {
+                    io_error = Some(format!("写入分块文件失败：{e}"));
+                    break;
+                }
+                written += data.len() as u64;
+                guard.sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+            Err(_) => {
+                // 客户端暂停 / 断线：连接层报错，分块作废但保留断点
+                aborted = true;
+                break;
+            }
+        }
+    }
+    if written < len && io_error.is_none() {
+        aborted = true;
+    }
+    if io_error.is_none() {
+        if let Err(e) = file.flush().await {
+            io_error = Some(format!("刷新分块文件失败：{e}"));
+        }
+    }
+    drop(file);
+
+    if let Some(msg) = io_error {
+        guard.error = Some(msg.clone());
+        drop(guard);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", &msg);
+    }
+    if aborted {
+        drop(guard);
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "upload_aborted",
+            "上传连接中断，已保留断点",
+        );
+    }
+
+    guard.finished = true;
+    let end_offset = handle.base + len;
+    match state.upload_finish_chunk(&handle.transfer_id, handle.generation, &id, end_offset) {
+        Ok(st) => Json(json!(st)).into_response(),
+        Err(msg) => json_error(StatusCode::CONFLICT, "upload_conflict", &msg),
     }
 }
 
@@ -670,6 +970,7 @@ fn embedded_response(asset: &'static crate::web::EmbeddedAsset, head_only: bool)
 mod tests {
     use super::*;
     use crate::model::TransferState;
+    use crate::state::UPLOAD_IDLE_SWEEP_MS;
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::path::PathBuf;
@@ -724,6 +1025,45 @@ mod tests {
         }
         req.push_str("\r\n");
         stream.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("response has headers");
+        let head = String::from_utf8_lossy(&buf[..split]).to_string();
+        let body = buf[split + 4..].to_vec();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        RawResponse { status, headers, body }
+    }
+
+    fn http_request_body(
+        port: u16,
+        method: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: &[u8],
+    ) -> RawResponse {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in extra {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
         let mut buf = Vec::new();
         stream.read_to_end(&mut buf).unwrap();
         let split = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("response has headers");
@@ -893,6 +1233,331 @@ mod tests {
         assert!(snap_json["stats"]["completed_count"].as_u64().unwrap() >= 2);
 
         handle.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn parse_json(body: &[u8]) -> Value {
+        serde_json::from_slice(body).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_upload_receives_resumable_chunks_into_inbox() {
+        let base = temp_base("upload");
+        let data_dir = base.join("data");
+        let state = AppState::new(data_dir.clone(), 0);
+        let (_addr, handle) = serve(state.clone(), 0).await.unwrap();
+        let port = state.port();
+        let content: Vec<u8> = (0..100_000u32).map(|i| (i % 239) as u8).collect();
+        let json_hdr = [("content-type", "application/json"), ("user-agent", "Mozilla/5.0 Chrome/131")];
+
+        // 1) 初始化上传：路径部分被剥掉，只留安全文件名
+        let init_body = json!({"name": "../../测试 数据.bin", "size": content.len()}).to_string();
+        let init = http_request_body(port, "POST", "/api/uploads/init", &json_hdr, init_body.as_bytes());
+        assert_eq!(init.status, 200, "init: {}", String::from_utf8_lossy(&init.body));
+        let init_json = parse_json(&init.body);
+        let upload_id = init_json["upload_id"].as_str().unwrap().to_string();
+        let transfer_id = init_json["transfer_id"].as_str().unwrap().to_string();
+        assert_eq!(init_json["name"].as_str(), Some("测试 数据.bin"));
+        assert_eq!(init_json["state"].as_str(), Some("active"));
+        assert_eq!(init_json["completed"].as_bool(), Some(false));
+        let t = state.transfer_by_id(&transfer_id).unwrap();
+        assert_eq!(t.direction, "receive");
+        assert!(t.is_receive());
+        assert_eq!(t.mode, "upload");
+        assert_eq!(t.total_size, 100_000);
+
+        // 2) 第 1 块：0..40000
+        let put_path = format!("/api/uploads/{upload_id}/data");
+        let path1 = format!("{put_path}?offset=0");
+        let r1 = http_request_body(port, "PUT", &path1, &json_hdr, &content[..40_000]);
+        assert_eq!(r1.status, 200, "chunk1: {}", String::from_utf8_lossy(&r1.body));
+        let j1 = parse_json(&r1.body);
+        assert_eq!(j1["received"].as_u64(), Some(40_000));
+        assert_eq!(j1["state"].as_str(), Some("active"));
+        let t = state.transfer_by_id(&transfer_id).unwrap();
+        assert_eq!(t.state, TransferState::Active);
+        assert_eq!(t.transferred, 40_000);
+        assert_eq!(t.segments, 1);
+
+        // 3) 第 2 块只写了一半就断开：半块作废，断点保留在 40000
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let head = format!(
+                "PUT {put_path}?offset=40000 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
+                 Content-Type: application/octet-stream\r\nContent-Length: 30000\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&content[40_000..50_000]).unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf);
+        }
+        let mut t = state.transfer_by_id(&transfer_id).unwrap();
+        for _ in 0..50 {
+            t = state.transfer_by_id(&transfer_id).unwrap();
+            if t.state != TransferState::Active {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(t.state, TransferState::Interrupted, "半块中断后应记为可续传");
+        assert_eq!(t.transferred, 40_000);
+        let part_len = std::fs::metadata(state.upload_part_path(&upload_id)).unwrap().len();
+        assert_eq!(part_len, 40_000, "未提交的半块应被截掉");
+
+        // 4) 偏移不一致 → 409 offset_mismatch，并告知服务器真实进度
+        let wrong = http_request_body(port, "PUT", &path1, &json_hdr, &content[..100]);
+        assert_eq!(wrong.status, 409);
+        let wj = parse_json(&wrong.body);
+        assert_eq!(wj["error"].as_str(), Some("offset_mismatch"));
+        assert_eq!(wj["received"].as_u64(), Some(40_000));
+
+        // 5) 状态查询
+        let st = http_request(port, "GET", &format!("/api/uploads/{upload_id}"), &[]);
+        assert_eq!(st.status, 200);
+        let sj = parse_json(&st.body);
+        assert_eq!(sj["received"].as_u64(), Some(40_000));
+        assert_eq!(sj["state"].as_str(), Some("interrupted"));
+        assert_eq!(sj["name"].as_str(), Some("测试 数据.bin"));
+
+        // 6) 从 40000 续传剩余部分 → 完成并保存到收件箱
+        let resume_path = format!("{put_path}?offset=40000");
+        let r2 = http_request_body(port, "PUT", &resume_path, &json_hdr, &content[40_000..]);
+        assert_eq!(r2.status, 200, "chunk2: {}", String::from_utf8_lossy(&r2.body));
+        let j2 = parse_json(&r2.body);
+        assert_eq!(j2["completed"].as_bool(), Some(true));
+        assert_eq!(j2["state"].as_str(), Some("completed"));
+        assert_eq!(j2["name"].as_str(), Some("测试 数据.bin"));
+        assert_eq!(j2["received"].as_u64(), Some(100_000));
+        let t = state.transfer_by_id(&transfer_id).unwrap();
+        assert_eq!(t.state, TransferState::Completed);
+        assert_eq!(t.transferred, 100_000);
+        assert_eq!(t.resumed_count, 1);
+        assert_eq!(t.resumed_from, 40_000);
+        assert_eq!(t.segments, 3);
+        let saved = data_dir.join("inbox").join("测试 数据.bin");
+        assert_eq!(std::fs::read(&saved).unwrap(), content, "收件箱文件内容应与上传一致");
+        assert!(!state.upload_part_path(&upload_id).exists(), "完成后应清理分块文件");
+
+        // 7) 同名文件再次上传 → 自动改名，不覆盖已有文件
+        let init2 = http_request_body(
+            port,
+            "POST",
+            "/api/uploads/init",
+            &json_hdr,
+            json!({"name": "测试 数据.bin", "size": 3}).to_string().as_bytes(),
+        );
+        let ij2 = parse_json(&init2.body);
+        let up2 = ij2["upload_id"].as_str().unwrap().to_string();
+        let r3 = http_request_body(
+            port,
+            "PUT",
+            &format!("/api/uploads/{up2}/data?offset=0"),
+            &json_hdr,
+            b"abc",
+        );
+        let j3 = parse_json(&r3.body);
+        assert_eq!(j3["completed"].as_bool(), Some(true));
+        assert_eq!(j3["name"].as_str(), Some("测试 数据 (2).bin"));
+        assert_eq!(std::fs::read(data_dir.join("inbox").join("测试 数据 (2).bin")).unwrap(), b"abc");
+
+        // 8) 空文件：init 即完成
+        let init_empty = http_request_body(
+            port,
+            "POST",
+            "/api/uploads/init",
+            &json_hdr,
+            json!({"name": "empty.txt", "size": 0}).to_string().as_bytes(),
+        );
+        let ej = parse_json(&init_empty.body);
+        assert_eq!(ej["completed"].as_bool(), Some(true));
+        assert_eq!(std::fs::metadata(data_dir.join("inbox").join("empty.txt")).unwrap().len(), 0);
+
+        // 9) 取消：清理分块文件，状态记为已取消，后续分块被拒绝
+        let init3 = http_request_body(
+            port,
+            "POST",
+            "/api/uploads/init",
+            &json_hdr,
+            json!({"name": "cancel-me.bin", "size": 5000}).to_string().as_bytes(),
+        );
+        let cj = parse_json(&init3.body);
+        let up3 = cj["upload_id"].as_str().unwrap().to_string();
+        let tid3 = cj["transfer_id"].as_str().unwrap().to_string();
+        let c1 = http_request_body(
+            port,
+            "PUT",
+            &format!("/api/uploads/{up3}/data?offset=0"),
+            &json_hdr,
+            &[7u8; 1000],
+        );
+        assert_eq!(c1.status, 200);
+        let cancel = http_request(
+            port,
+            "POST",
+            &format!("/api/uploads/{up3}/cancel"),
+            &[("content-length", "0")],
+        );
+        assert_eq!(cancel.status, 200);
+        assert_eq!(state.transfer_by_id(&tid3).unwrap().state, TransferState::Cancelled);
+        assert!(!state.upload_part_path(&up3).exists());
+        assert!(!data_dir.join("uploads").join(format!("{up3}.json")).exists());
+        let after_cancel = http_request_body(
+            port,
+            "PUT",
+            &format!("/api/uploads/{up3}/data?offset=1000"),
+            &json_hdr,
+            &[7u8; 100],
+        );
+        assert_eq!(after_cancel.status, 409);
+        let st3 = http_request(port, "GET", &format!("/api/uploads/{up3}"), &[]);
+        assert_eq!(parse_json(&st3.body)["state"].as_str(), Some("cancelled"));
+
+        // 10) 关闭接收开关后拒绝新上传
+        state.set_accept_uploads(false);
+        let denied = http_request_body(
+            port,
+            "POST",
+            "/api/uploads/init",
+            &json_hdr,
+            json!({"name": "x.bin", "size": 10}).to_string().as_bytes(),
+        );
+        assert_eq!(denied.status, 403);
+        assert_eq!(parse_json(&denied.body)["error"].as_str(), Some("uploads_disabled"));
+        state.set_accept_uploads(true);
+
+        // 11) 快照 / 日志 / 收件箱
+        let snap = http_request(port, "GET", "/api/snapshot", &[]);
+        let snap_json = parse_json(&snap.body);
+        assert_eq!(snap_json["server"]["accept_uploads"].as_bool(), Some(true));
+        assert_eq!(snap_json["stats"]["received_count"].as_u64(), Some(3), "两次同名上传 + 空文件");
+        assert_eq!(snap_json["stats"]["inbox_count"].as_u64(), Some(3));
+        assert_eq!(snap_json["stats"]["inbox_bytes"].as_u64(), Some(100_000 + 3));
+        assert_eq!(snap_json["inbox"]["items"].as_array().unwrap().len(), 3);
+        let logs = parse_json(&http_request(port, "GET", "/api/logs?limit=50", &[]).body);
+        let items = logs["items"].as_array().unwrap();
+        assert!(items.iter().any(|t| t["direction"] == "receive" && t["state"] == "completed"));
+        let jsonl = std::fs::read_to_string(state.events_path()).unwrap();
+        assert!(jsonl.lines().any(|l| {
+            let v: Value = serde_json::from_str(l).unwrap_or(Value::Null);
+            v["direction"] == "receive" && v["action"] == "resume" && v["file_name"] == "测试 数据.bin"
+        }));
+        let human = std::fs::read_to_string(state.human_log_path()).unwrap();
+        assert!(human.contains("[接收]"), "人类可读日志应标注接收方向");
+
+        // 12) 从收件箱删除（只删普通文件，且不能越权）
+        let inbox_item = snap_json["inbox"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "empty.txt")
+            .unwrap();
+        let removed = state.remove_inbox_item(inbox_item["id"].as_str().unwrap()).unwrap();
+        assert_eq!(removed, "empty.txt");
+        assert!(!data_dir.join("inbox").join("empty.txt").exists());
+        assert!(state.remove_inbox_item("../../secret").is_err());
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upload_pause_at_chunk_boundary_becomes_resumable() {
+        let base = temp_base("upload-pause");
+        let data_dir = base.join("data");
+        let state = AppState::new(data_dir.clone(), 0);
+        let (_addr, handle) = serve(state.clone(), 0).await.unwrap();
+        let port = state.port();
+        let content: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+        let json_hdr = [("content-type", "application/json")];
+        let init = http_request_body(
+            port,
+            "POST",
+            "/api/uploads/init",
+            &json_hdr,
+            json!({"name": "暂停边界.bin", "size": content.len()}).to_string().as_bytes(),
+        );
+        let ij = parse_json(&init.body);
+        let upload_id = ij["upload_id"].as_str().unwrap().to_string();
+        let transfer_id = ij["transfer_id"].as_str().unwrap().to_string();
+
+        // 第 1 块完整提交后暂停（模拟用户在分块边界点暂停 / 关闭页面 / 断网）
+        let r1 = http_request_body(
+            port,
+            "PUT",
+            &format!("/api/uploads/{upload_id}/data?offset=0"),
+            &json_hdr,
+            &content[..30_000],
+        );
+        assert_eq!(r1.status, 200, "chunk1: {}", String::from_utf8_lossy(&r1.body));
+        assert_eq!(state.transfer_by_id(&transfer_id).unwrap().state, TransferState::Active);
+
+        // 空闲超过阈值后查询状态：从「传输中」归为「已中断 · 可续传」，.part 仍停在已提交进度
+        std::thread::sleep(Duration::from_millis(500));
+        let st = http_request(port, "GET", &format!("/api/uploads/{upload_id}"), &[]);
+        let sj = parse_json(&st.body);
+        assert_eq!(sj["state"].as_str(), Some("interrupted"), "分块边界暂停后应归为可续传: {sj}");
+        assert_eq!(sj["received"].as_u64(), Some(30_000));
+        let t = state.transfer_by_id(&transfer_id).unwrap();
+        assert_eq!(t.state, TransferState::Interrupted);
+        assert_eq!(std::fs::metadata(state.upload_part_path(&upload_id)).unwrap().len(), 30_000);
+
+        // 续传剩余部分：resumed_count 自增、resumed_from 正确，完成后落盘收件箱
+        let r2 = http_request_body(
+            port,
+            "PUT",
+            &format!("/api/uploads/{upload_id}/data?offset=30000"),
+            &json_hdr,
+            &content[30_000..],
+        );
+        assert_eq!(r2.status, 200, "chunk2: {}", String::from_utf8_lossy(&r2.body));
+        assert_eq!(parse_json(&r2.body)["completed"].as_bool(), Some(true));
+        let t = state.transfer_by_id(&transfer_id).unwrap();
+        assert_eq!(t.state, TransferState::Completed);
+        assert_eq!(t.resumed_count, 1);
+        assert_eq!(t.resumed_from, 30_000);
+        assert_eq!(std::fs::read(data_dir.join("inbox").join("暂停边界.bin")).unwrap(), content);
+        let jsonl = std::fs::read_to_string(state.events_path()).unwrap();
+        assert!(jsonl.lines().any(|l| {
+            let v: Value = serde_json::from_str(l).unwrap_or(Value::Null);
+            v["action"] == "interrupted" && v["file_name"] == "暂停边界.bin" && v["direction"] == "receive"
+        }));
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upload_idle_sweep_marks_interrupted_in_snapshot() {
+        let base = temp_base("upload-sweep");
+        let data_dir = base.join("data");
+        let state = AppState::new(data_dir.clone(), 0);
+        let init = state
+            .upload_init(InitUpload {
+                name: "孤儿边界.bin".into(),
+                size: 1000,
+                client_ip: "127.0.0.1".into(),
+                device: "test".into(),
+                user_agent: "test".into(),
+            })
+            .unwrap();
+        // 模拟「分块已提交、客户端随即消失（关页 / 断网）」：记录停在 active 且没有在途分块
+        let h = state
+            .upload_begin_chunk(&init.upload_id, 0, 400, "127.0.0.1", "test", "test")
+            .unwrap();
+        let st = state
+            .upload_finish_chunk(&h.transfer_id, h.generation, &init.upload_id, 400)
+            .unwrap();
+        assert_eq!(st.state, TransferState::Active);
+        assert_eq!(state.transfer_by_id(&init.transfer_id).unwrap().state, TransferState::Active);
+
+        tokio::time::sleep(Duration::from_millis((UPLOAD_IDLE_SWEEP_MS as u64) + 250)).await;
+        let snap = state.snapshot();
+        let t = state.transfer_by_id(&init.transfer_id).unwrap();
+        assert_eq!(t.state, TransferState::Interrupted, "空闲超时后快照采样应归为可续传");
+        assert_eq!(snap.stats.active_count, 0);
+        assert_eq!(snap.stats.interrupted_count, 1);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

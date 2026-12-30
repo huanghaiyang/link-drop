@@ -1,9 +1,9 @@
 [package]
 name = "linkdrop"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "LinkDrop 链传 —— Rust + CPUI + Vite 的局域网软链内容库文件传输站"
+description = "LinkDrop 链传 —— Rust + CPUI + Vite 的局域网软链内容库文件互传站（下载 + 网页上传到电脑收件箱）"
 license = "MIT"
 
 [lib]
